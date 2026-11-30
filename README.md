@@ -237,6 +237,7 @@ Deeper detail: [ARCHITECTURE.md](ARCHITECTURE.md) and [SPEC.md](SPEC.md).
 A parsed index takes about 2.5 to 3 times its file's size in memory (measured on five real indexes, 0.5 MB to 112 MB). Two settings keep long-running processes bounded:
 
 - **`JDOCMUNCH_INDEX_CACHE_MAX_BYTES`** caps the indexes the server keeps parsed between calls. The default is 512 MiB, estimated as 3 times each index file's size. Past it, the least recently used index is dropped and re-read when it's next needed. A single index larger than the cap is still kept. `0` or less turns the byte cap off; the 8-index cap stays either way.
+- **`JDOCMUNCH_INDEX_CACHE_TTL`** (seconds, off by default) drops a parsed index that no call has used for that long, even if no further call arrives. The next call that needs it reads it again. Unset, `0`, negative or invalid values leave it off. See the idle timer under [Background behavior](#background-behavior-fully-disclosed).
 - **`JDOCMUNCH_WATCH_INPROCESS=1`** makes the watcher re-index in its own process instead of a child per batch (see below).
 
 ---
@@ -320,6 +321,14 @@ or calls Windows' on-device OCR. Neither opens a network connection. The text
 is cached under your doc-index directory (`.office_cache/ocr`). Nothing runs in
 the background and nothing is installed. See [Scanned PDFs](#scanned-pdfs) for
 what OCR'd text exposes.
+
+**One timer thread, only if you set `JDOCMUNCH_INDEX_CACHE_TTL`.** With a
+positive value, the server keeps one daemon timer thread
+(`jdocmunch-index-cache-ttl`) that drops parsed indexes left unused for that
+many seconds. It runs only while an index is cached and stops when the cache
+is empty. It reads nothing from disk and opens no network connection. With
+the variable unset, no thread starts
+([#221](https://github.com/jgravelle/jdocmunch-mcp/issues/221)).
 
 **A child process per watcher batch.** The watcher (`jdocmunch-mcp watch`, or
 the `jdocmunch-watch` login service) re-indexes each batch of changed files in a

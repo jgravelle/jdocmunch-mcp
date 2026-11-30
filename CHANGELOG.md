@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)
+
+The server keeps up to 8 parsed indexes between calls, bounded by count and
+by `JDOCMUNCH_INDEX_CACHE_MAX_BYTES`. Neither bound frees an index that is
+only idle, so a server left connected after one session kept its last index
+until it exited, and the byte cap keeps one oversized index on purpose. With
+`JDOCMUNCH_INDEX_CACHE_TTL` set to a positive number of seconds, an index no
+call has used for that long is dropped, and the next call that needs it reads
+it again. A use restarts the interval. One daemon timer thread per process
+does the release, set for the earliest expiry and stopped when the cache is
+empty. Unset, zero, negative or invalid values start no thread, so the
+default is unchanged. One timer wait is capped at a day, because a longer
+wait raises inside the thread on Windows and the timer would stop. The design
+matches jcodemunch-mcp's fix for the same report. Reported, with a weakref
+probe and a patch this change builds on, by @mmashwani.
+
 ## [1.151.6] - 2026-11-24 - a `paths` call keeps the walk's secret check and cap report
 
 ### Fixed - a file listed in `paths` is refused as a secret like the walk refuses it (#216)

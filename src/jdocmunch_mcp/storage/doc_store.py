@@ -5,6 +5,7 @@ import functools
 import inspect
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -258,6 +259,27 @@ _INDEX_CACHE_LOCK = threading.RLock()
 #: 2.52x and 2.84x by RSS on Linux. 3 errs toward evicting early.
 _INDEX_CACHE_FOOTPRINT_MULTIPLIER = 3
 _INDEX_CACHE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+# jdoc#221 (@mmashwani): neither bound above releases an index that is merely
+# idle. A stdio server that served one session and was left connected keeps
+# its last index for good, and the byte budget keeps one oversized entry on
+# purpose. JDOCMUNCH_INDEX_CACHE_TTL (seconds, opt-in) retires an entry unused
+# for that long. Last use is kept per key, and like the estimates it is read
+# only for keys still cached.
+_INDEX_CACHE_LAST_USED: dict = {}
+# At most ONE idle timer per process, and none at all unless the TTL is
+# positive, so a default install starts no thread. It is set for the earliest
+# expiry; when it fires it drops what is stale and sets itself for the next
+# expiry, and it stops once the cache is empty. A hit only moves an expiry
+# LATER, so a timer already set fires early, finds nothing stale and re-arms.
+# Guarded by _INDEX_CACHE_LOCK. Same design as jcodemunch-mcp#1626.
+_IDLE_TIMER_NAME = "jdocmunch-index-cache-ttl"
+_idle_timer: Optional[threading.Timer] = None
+_idle_timer_fires_at = 0.0
+_idle_timer_start_failed = False
+# A Timer wait past threading.TIMEOUT_MAX (about 49.7 days on Windows) raises
+# OverflowError INSIDE the timer thread, which then dies silently and releases
+# nothing. One wait is capped at a day; a longer TTL re-arms.
+_IDLE_TIMER_MAX_WAIT = 86400.0
 
 
 def _stamp_load_provenance(index, index_path, mtime_ns: int):
@@ -283,12 +305,103 @@ def _stamp_load_provenance(index, index_path, mtime_ns: int):
 
 
 def _index_cache_get(key: tuple):
-    """LRU lookup — moves the entry to the most-recently-used end on hit."""
+    """LRU lookup — moves the entry to the most-recently-used end on hit.
+
+    A hit also restarts the entry's idle interval (#221).
+    """
     with _INDEX_CACHE_LOCK:
+        now = time.monotonic()
+        ttl = _index_cache_ttl_seconds()
+        _evict_idle_indexes_locked(ttl, now)
         val = _INDEX_CACHE.get(key)
         if val is not None:
             _INDEX_CACHE.move_to_end(key)
+            _INDEX_CACHE_LAST_USED[key] = now
+            # A TTL turned on after the index was cached still gets its timer.
+            _arm_idle_timer_locked(ttl, now)
         return val
+
+
+def _index_cache_ttl_seconds() -> float:
+    """``JDOCMUNCH_INDEX_CACHE_TTL``, read per call; unset, ``<= 0`` or invalid = off."""
+    raw = os.environ.get("JDOCMUNCH_INDEX_CACHE_TTL", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        ttl = float(raw)
+    except ValueError:
+        return 0.0
+    return ttl if math.isfinite(ttl) and ttl > 0 else 0.0
+
+
+def _evict_idle_indexes_locked(ttl: float, now: float) -> int:
+    """Drop entries unused for ``ttl`` seconds. Caller holds ``_INDEX_CACHE_LOCK``.
+
+    An entry with no recorded use (put straight into ``_INDEX_CACHE`` by a
+    test) starts its interval now instead of never expiring.
+    """
+    for k in [k for k in _INDEX_CACHE_LAST_USED if k not in _INDEX_CACHE]:
+        del _INDEX_CACHE_LAST_USED[k]
+    if ttl <= 0:
+        return 0
+    stale = [
+        k for k in _INDEX_CACHE
+        if now - _INDEX_CACHE_LAST_USED.setdefault(k, now) >= ttl
+    ]
+    for k in stale:
+        _INDEX_CACHE.pop(k, None)
+        _INDEX_CACHE_ESTIMATES.pop(k, None)
+        _INDEX_CACHE_LAST_USED.pop(k, None)
+    return len(stale)
+
+
+def _arm_idle_timer_locked(ttl: float, now: float) -> None:
+    """Set the idle timer for the earliest expiry, or stop it. Caller holds the lock."""
+    global _idle_timer, _idle_timer_fires_at, _idle_timer_start_failed
+    if ttl <= 0 or not _INDEX_CACHE:
+        if _idle_timer is not None:
+            _idle_timer.cancel()
+            _idle_timer = None
+        return
+    due = min(_INDEX_CACHE_LAST_USED.setdefault(k, now) for k in _INDEX_CACHE) + ttl
+    if _idle_timer is not None and _idle_timer.is_alive() and _idle_timer_fires_at <= due:
+        return
+    if _idle_timer is not None:
+        _idle_timer.cancel()
+        _idle_timer = None
+    wait = min(max(0.0, due - now) + 0.01, _IDLE_TIMER_MAX_WAIT)
+    timer = threading.Timer(wait, _idle_timer_fired)
+    timer.daemon = True
+    timer.name = _IDLE_TIMER_NAME
+    try:
+        timer.start()
+    except RuntimeError:
+        # No thread can be started (exhausted, or interpreter shutdown). The
+        # release is an opt-in saving and must never fail the load that cached
+        # the index. Every later hit retries; the traceback is logged once.
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "could not start the idle index-cache timer",
+            exc_info=not _idle_timer_start_failed,
+        )
+        _idle_timer_start_failed = True
+        return
+    _idle_timer, _idle_timer_fires_at = timer, now + wait
+
+
+def _idle_timer_fired() -> None:
+    global _idle_timer
+    with _INDEX_CACHE_LOCK:
+        # A timer cancelled or replaced while it waited for the lock does
+        # nothing: the live timer, if any, owns the next expiry.
+        if _idle_timer is not threading.current_thread():
+            return
+        _idle_timer = None
+        now = time.monotonic()
+        ttl = _index_cache_ttl_seconds()
+        _evict_idle_indexes_locked(ttl, now)
+        _arm_idle_timer_locked(ttl, now)
 
 
 def _index_cache_max_bytes() -> int:
@@ -323,6 +436,8 @@ def _index_cache_clear() -> None:
     with _INDEX_CACHE_LOCK:
         _INDEX_CACHE.clear()
         _INDEX_CACHE_ESTIMATES.clear()
+        _INDEX_CACHE_LAST_USED.clear()
+        _arm_idle_timer_locked(0.0, time.monotonic())  # an empty cache needs no timer
 
 
 def _index_cache_put(key: tuple, value) -> None:
@@ -333,17 +448,24 @@ def _index_cache_put(key: tuple, value) -> None:
     call.
     """
     with _INDEX_CACHE_LOCK:
+        now = time.monotonic()
+        ttl = _index_cache_ttl_seconds()
+        _evict_idle_indexes_locked(ttl, now)
         _INDEX_CACHE[key] = value
         _INDEX_CACHE.move_to_end(key)
         _INDEX_CACHE_ESTIMATES[key] = _index_cache_estimate(key)
+        _INDEX_CACHE_LAST_USED[key] = now
         while len(_INDEX_CACHE) > _INDEX_CACHE_MAXSIZE:
             old, _ = _INDEX_CACHE.popitem(last=False)
             _INDEX_CACHE_ESTIMATES.pop(old, None)
+            _INDEX_CACHE_LAST_USED.pop(old, None)
         budget = _index_cache_max_bytes()
         if budget > 0:
             while len(_INDEX_CACHE) > 1 and _index_cache_bytes() > budget:
                 old, _ = _INDEX_CACHE.popitem(last=False)
                 _INDEX_CACHE_ESTIMATES.pop(old, None)
+                _INDEX_CACHE_LAST_USED.pop(old, None)
+        _arm_idle_timer_locked(ttl, now)
 
 
 def _file_hash(content: str) -> str:
@@ -381,6 +503,9 @@ def _evict_index_cache(index_path: Path) -> None:
         for k in stale:
             del _INDEX_CACHE[k]
             _INDEX_CACHE_ESTIMATES.pop(k, None)
+            _INDEX_CACHE_LAST_USED.pop(k, None)
+        # An emptied cache keeps no timer (#221).
+        _arm_idle_timer_locked(_index_cache_ttl_seconds(), time.monotonic())
 
 
 def _load_sidecar_vectors(sidecar_path: str) -> dict:
