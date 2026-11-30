@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
+
 ### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)
 
 The server keeps up to 8 parsed indexes between calls, bounded by count and
