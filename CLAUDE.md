@@ -1,6 +1,6 @@
 # jdocmunch-mcp
 
-**Version:** 1.151.6 |
+**Version:** 1.152.0 |
 **Tests:** `PYTHONPATH=src python -m pytest tests/ -q`
 
 ⚠ **`python -m pytest`, not bare `pytest`**, matching the rest of
@@ -59,6 +59,12 @@ version it came from; `CHANGELOG.md` has that release's full entry.
 
 **Writing a fix**
 
+- ⚠ **A `threading.Timer` wait past `threading.TIMEOUT_MAX` raises
+  INSIDE the timer thread**, which dies and does nothing. On Windows that
+  limit is 4,294,967 s (49.7 days). The idle index-cache timer caps one
+  wait at a day and re-arms (#221; the cap came from @mmashwani's patch).
+  Any timer whose wait comes from a user setting needs the same cap.
+  (v1.152.0)
 - ⚠ **A cap on WORK must not also cap DETECTION.** `pdf_has_textless_pages`
   looked only at the first `ocr_max_pages` pages, so a scan on page 55 sent
   the PDF down the non-OCR path, where the `ocr_pages_capped` skip can't be
