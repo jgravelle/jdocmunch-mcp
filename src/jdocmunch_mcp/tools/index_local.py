@@ -2034,6 +2034,20 @@ def index_local(
     claim_store = None
 
     try:
+        from ._corpus_identity import (
+            candidate_rows,
+            corpus_norm_root,
+            find_equivalent_indexes,
+            find_shaped_full_corpus_indexes,
+            selection_descriptor,
+            selection_identical,
+            selection_is_full,
+        )
+
+        explicit_name = bool(name and str(name).strip())
+        root_key = corpus_norm_root(folder_path)
+        reuse_fields: dict = {}
+
         # jdoc#116: resolve the effective shaping patterns BEFORE discovery,
         # because inheritance has to change which files the walk visits. A
         # descriptor inherited without the patterns would assert an exclusion
@@ -2048,6 +2062,91 @@ def index_local(
         # gets None, which is precisely the population this issue is about.
         store = DocStore(base_path=storage_path)
         _prior = store.load_index(owner, repo_name)
+        if (
+            _prior is None and not explicit_name and not paths
+            and extra_ignore_patterns is None
+        ):
+            initial_selection = selection_descriptor(
+                None, follow_symlinks=follow_symlinks,
+            )
+            # Keep the existing selection-aware route when it already matches.
+            # Otherwise a named whole corpus may supply the omitted patterns,
+            # but a summary row cannot prove what discovery must exclude.
+            if not find_equivalent_indexes(
+                store, root_key, initial_selection,
+                exclude_repo=repo_id, mode="refresh",
+            ):
+                candidates = find_shaped_full_corpus_indexes(store, root_key)
+                pattern_candidates = []
+                viable = []
+                for entry in candidates:
+                    candidate_name = entry["repo"].partition("/")[2]
+                    try:
+                        candidate = store.load_index(owner, candidate_name)
+                    except Exception:
+                        candidate = None
+                    if candidate is None:
+                        return {
+                            "success": False,
+                            "error": "corpus_identity_unavailable",
+                            "candidates": candidate_rows([entry]),
+                            "hint": (
+                                "The existing index could not be loaded. "
+                                "Select its name explicitly after resolving "
+                                "the load failure. No index was modified."
+                            ),
+                        }
+                    # A shape digest alone cannot supply omitted ignore patterns.
+                    if not candidate.corpus_shape_patterns:
+                        continue
+                    pattern_candidates.append(entry)
+                    if (
+                        not candidate.source_root
+                        or corpus_norm_root(Path(candidate.source_root).resolve()) != root_key
+                        or not selection_is_full(candidate.corpus_selection)
+                    ):
+                        continue
+                    recovered_selection = selection_descriptor(
+                        None,
+                        extra_ignore_patterns=candidate.corpus_shape_patterns,
+                        follow_symlinks=follow_symlinks,
+                    )
+                    if selection_identical(candidate.corpus_selection, recovered_selection):
+                        viable.append((entry, candidate))
+                if len(viable) > 1:
+                    return {
+                        "success": False,
+                        "error": "ambiguous_corpus_identity",
+                        "candidates": candidate_rows([entry for entry, _ in viable]),
+                        "total_matches": len(viable),
+                        "hint": (
+                            "Multiple existing indexes can supply the omitted "
+                            "corpus shape. Pass name= selecting one to refresh. "
+                            "No index was created or modified."
+                        ),
+                    }
+                if viable:
+                    entry, _prior = viable[0]
+                    reuse_fields = {
+                        "reused_established_handle": True,
+                        "requested_handle": repo_id,
+                        "established_handle": entry["repo"],
+                    }
+                    repo_name = entry["repo"].partition("/")[2]
+                    repo_id = f"{owner}/{repo_name}"
+                elif pattern_candidates:
+                    return {
+                        "success": False,
+                        "error": "corpus_shape_unrecoverable",
+                        "candidates": candidate_rows(pattern_candidates),
+                        "total_candidates": len(pattern_candidates),
+                        "hint": (
+                            "The stored corpus shape cannot be reproduced "
+                            "with the current settings and stored patterns. "
+                            "Pass name= and the intended shaping arguments "
+                            "explicitly. No index was created or modified."
+                        ),
+                    }
         inherited_patterns: list = []
         if extra_ignore_patterns is None and _prior is not None:
             inherited_patterns = list(
@@ -2109,21 +2208,13 @@ def index_local(
         # stays refreshable; an explicit *conflicting* name returns a conflict;
         # several equivalent legacy indexes return bounded ambiguity — never a
         # guess, never another copy.
-        from ._corpus_identity import (
-            candidate_rows,
-            corpus_norm_root,
-            find_equivalent_indexes,
-            selection_descriptor,
-        )
         from ..storage.corpus_claims import claim_key, release_claim, try_claim
 
-        explicit_name = bool(name and str(name).strip())
         call_selection = selection_descriptor(
             requested_rels if paths else None,
             extra_ignore_patterns=extra_ignore_patterns,
             follow_symlinks=follow_symlinks,
         )
-        root_key = corpus_norm_root(folder_path)
         # jdoc#82: two relations, deliberately distinct. Identity (symmetric,
         # order-independent) drives conflict and ambiguity; refresh coverage
         # (directional — a full index also absorbs a temporary subset call)
@@ -2134,7 +2225,6 @@ def index_local(
         equivalents = identity_matches if explicit_name else find_equivalent_indexes(
             store, root_key, call_selection, exclude_repo=repo_id, mode="refresh"
         )
-        reuse_fields: dict = {}
 
         if existing_index is None and equivalents:
             if explicit_name:

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed - omitted-name refreshes retain named corpus exclusions (#226)
+
+An omitted-name refresh of a tree indexed under a custom name with ignore patterns
+could create a second, wider index under the folder name. The refresh now recovers
+the stored patterns before discovery and reuses the established handle when its
+shape matches. Patternless shaped indexes, including follow-symlinks-only and older
+indexes, do not block a separate plain request; stored-pattern settings mismatches
+still refuse. Fix for [#226](https://github.com/jgravelle/jdocmunch-mcp/issues/226),
+contributed by [@mmashwani](https://github.com/mmashwani).
+
 ## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
 
 ### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)
