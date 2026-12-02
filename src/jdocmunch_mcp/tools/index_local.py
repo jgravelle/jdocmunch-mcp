@@ -38,7 +38,8 @@ from ..storage.doc_store import (
     reserved_index_name_suffix,
 )
 from ..summarizer import summarize_sections
-from ..embeddings import embed_sections, get_provider_name, should_embed
+from ..embeddings import get_provider_name, should_embed
+from ..embeddings.provider import prepare_embeddings
 from ._embedding_coverage import attach_embedding_coverage as _attach_embedding_coverage
 from ._embedding_coverage import attach_provider_failure as _attach_provider_failure
 from ._git import local_git_head, local_git_paths_dirty, local_git_paths_tracked, stable_local_git_state
@@ -1267,7 +1268,7 @@ _DISCOVERY_HARD_CEILING_MULT = 20  # safety: stop counting at max_files * this
 #: `unsupported_extension` are ordinary and would be thousands of paths on a
 #: real repo, which is how a disclosure becomes noise nobody reads.
 _ACTIONABLE_SKIP_REASONS = frozenset({
-    "oversize", "stat_error", "read_error", "office_extra_not_installed",
+    "oversize", "stat_error", "read_error", "walk_error", "office_extra_not_installed",
     # A scanned PDF with no text layer: the caller can OCR it elsewhere or
     # find a text copy, and coverage is not complete without it.
     "no_extractable_text",
@@ -1480,7 +1481,18 @@ def discover_doc_files(
         except Exception:
             pass
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_symlinks):
+    def on_walk_error(error):
+        failed_path = Path(error.filename) if error.filename else root
+        try:
+            rel_path = failed_path.relative_to(root).as_posix()
+        except ValueError:
+            rel_path = str(failed_path)
+        warnings.append(f"Failed to scan {failed_path}: {error}")
+        _count_skip(skip_counts, "walk_error", rel_path, skip_paths)
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, followlinks=follow_symlinks, onerror=on_walk_error,
+    ):
         dir_path = Path(dirpath)
         try:
             dir_rel = dir_path.relative_to(root).as_posix()
@@ -2904,6 +2916,7 @@ def index_local(
             new_sections = []
             raw_subset: dict = {}
             doc_types: dict = {}
+            parse_failed = False
 
             for rel_path in files_to_parse:
                 content = current_files[rel_path]
@@ -2917,11 +2930,13 @@ def index_local(
                         doc_types[f".{ext}"] = doc_types.get(f".{ext}", 0) + 1
                 except Exception as e:
                     warnings.append(f"Failed to parse {rel_path}: {e}")
+                    parse_failed = True
 
             new_sections = summarize_sections(new_sections, use_ai=use_ai_summaries)
             _annotate_roles(new_sections)
+            embedding_batch = None
             if use_embeddings:
-                new_sections = embed_sections(
+                embedding_batch = prepare_embeddings(
                     new_sections,
                     owner=owner, name=repo_name, storage_path=storage_path,
                 )
@@ -2930,11 +2945,25 @@ def index_local(
             # every kept section body; the sidecar rebuild below needs every
             # body again. Record them once and reuse.
             content_sink: dict = {}
+            sidecar_skips: dict = {}
+            compact_embeddings = bool(
+                not paths and deleted and not parse_failed
+                and discovered_count <= max_files
+                and not any(walk_skip_counts.get(r) for r in _ACTIONABLE_SKIP_REASONS)
+            )
+            if not paths and deleted and not compact_embeddings:
+                sidecar_skips["embedding_compaction"] = {
+                    "reason": "compaction_declined",
+                    "detail": "Embedding compaction was not attempted because discovery or parsing was incomplete.",
+                }
             updated = store.incremental_save(
                 owner=owner, name=repo_name,
                 changed_files=changed, new_files=new, deleted_files=deleted,
                 new_sections=new_sections, raw_files=raw_subset, doc_types=doc_types,
                 content_sink=content_sink,
+                embedding_batch=embedding_batch,
+                compact_embeddings=compact_embeddings,
+                sidecar_skips=sidecar_skips,
                 # jdoc#136: the walk already read every mtime for `changes`;
                 # persisting the touched ones is what makes list_docs work.
                 file_mtimes=_iso_mtimes(mtimes_by_relpath, raw_subset),
@@ -2955,7 +2984,6 @@ def index_local(
             # drops it), so hydrate through the store's byte-range loader before
             # building; the in-memory raw text for files touched THIS run is not
             # on disk under the old byte offsets yet, so it shadows the loader.
-            sidecar_skips: dict = {}
             if updated is not None:
                 try:
                     reloaded = store.load_index(owner, repo_name)
@@ -3007,14 +3035,12 @@ def index_local(
                         except Exception:
                             return ""
 
-                    sidecar_skips = _write_sidecars(
+                    sidecar_skips.update(_write_sidecars(
                         storage_path, owner, repo_name,
                         _sidecar_view(updated.sections, content_for=_content_for),
-                    )
+                    ))
                 except Exception as _e:
-                    sidecar_skips = {
-                        "all": {"reason": "error", "detail": str(_e)[:200]}
-                    }
+                    sidecar_skips["all"] = {"reason": "error", "detail": str(_e)[:200]}
 
             incremental_changes = _build_changes_list(
                 new=list(new),
@@ -3109,15 +3135,15 @@ def index_local(
 
         all_sections = summarize_sections(all_sections, use_ai=use_ai_summaries)
         _annotate_roles(all_sections)
+        embedding_batch = None
         if use_embeddings:
             # jdoc#107: prune ONLY here. This pass holds the whole corpus, so
             # the sidecar it writes is authoritative and stale vectors for
             # removed sections should go. The incremental path above must NOT
             # prune — its `sections` is just the changed documents.
-            all_sections = embed_sections(
+            embedding_batch = prepare_embeddings(
                 all_sections,
                 owner=owner, name=repo_name, storage_path=storage_path,
-                prune=True,
             )
 
         # v1.103.0: coverage contract from the full discovery walk. Recorded
@@ -3141,6 +3167,7 @@ def index_local(
         # sidecars (the related-graph build especially) are best-effort
         # enrichment; a slow or failing one must never delay or block the
         # index that retrieval actually needs.
+        sidecar_skips: dict = {}
         saved = store.save_index(
             owner=owner,
             name=repo_name,
@@ -3163,14 +3190,16 @@ def index_local(
             ocr_requested=ocr_requested,
             reconciliation_state=provisional_state,
             coverage=coverage_block or None,
+            embedding_batch=embedding_batch,
+            sidecar_skips=sidecar_skips,
             **lineage_kwargs,
         )
 
         # jdoc#117: all four derived sidecars, in one place, each reporting its
         # own skip. See _write_sidecars for why the bare passes are gone.
-        sidecar_skips = _write_sidecars(
+        sidecar_skips.update(_write_sidecars(
             storage_path, owner, repo_name, _sidecar_view(all_sections)
-        )
+        ))
         dedup_skipped = sidecar_skips.get("dedup")
 
         # v1.29.0: opt-in autotune. Runs the v1.23 weight tuner on this

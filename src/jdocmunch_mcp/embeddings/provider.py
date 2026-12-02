@@ -25,6 +25,7 @@ import math
 import os
 import subprocess
 import threading
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:  # annotations below are strings; this makes them resolvable
@@ -85,7 +86,7 @@ def _section_embed_text(section) -> str:
     return "\n".join(parts)
 
 
-def _embed_cache_key(section) -> str:
+def _embed_cache_key(section, *, embed_chars: Optional[int] = None) -> str:
     """Cache key for a section's embedding: content_hash salted with the embed
     text-derivation version, so a derivation change (#58) invalidates cleanly.
 
@@ -107,7 +108,7 @@ def _embed_cache_key(section) -> str:
     h = getattr(section, "content_hash", "") or ""
     if not h:
         return ""
-    chars = _embed_chars()
+    chars = _embed_chars() if embed_chars is None else embed_chars
     if chars == _DEFAULT_EMBED_CHARS:
         return f"{h}#{_EMBED_TEXT_VERSION}"
     return f"{h}#{_EMBED_TEXT_VERSION}-{chars}"
@@ -962,41 +963,37 @@ def sidecar_identity(name: str) -> tuple[str, str, Optional[int]]:
     return (name, model, dim)
 
 
-def embed_sections(
+@dataclass
+class EmbeddingBatch:
+    """Prepared vectors and their derivation, with no pending external work."""
+
+    provider: str
+    model: str
+    dim: Optional[int]
+    embed_chars: int
+    previous_identity: Optional[dict]
+    rows: dict[str, list]
+    new_rows: list[tuple[str, list]]
+    legacy_rows: dict[str, list]
+    failed: bool
+
+
+def prepare_embeddings(
     sections: list,
     *,
     owner: Optional[str] = None,
     name: Optional[str] = None,
     storage_path: Optional[str] = None,
-    prune: bool = False,
-) -> list:
-    """Generate and attach embeddings to sections in-place.
+) -> Optional[EmbeddingBatch]:
+    """Attach vectors in-place without writing the sidecar.
 
-    When ``owner`` and ``name`` are supplied, looks up cached vectors keyed
-    by ``content_hash`` from ``~/.doc-index/<owner>/<name>.embeddings.jsonl``.
-    Only cache misses are sent to the provider — typical incremental
-    re-indexes touch <10% of sections, so cache hit-rate dominates cost.
-
-    Cache header records (provider, model, dim); a mismatch on load
-    purges the file and forces a full re-embed.
-
-    ⚠⚠ ``prune`` decides whether the sidecar is REWRITTEN from ``sections``
-    or MERGED into. It defaults to False (merge) because the sidecar is not
-    really a cache: since jdoc#75 the vectors are stripped from the monolith
-    at save time and live ONLY here, so dropping an entry destroys it.
-    jdoc#107: this rewrote unconditionally, and on an incremental refresh
-    ``sections`` holds only the changed documents — a reporter's 5,316-vector
-    sidecar came back with 21, exit 0, no warning. Pass ``prune=True`` ONLY
-    from a full-corpus pass, where ``sections`` is authoritative and stale
-    entries for deleted sections should go.
-
-    Silently degrades to no-embeddings when no provider is configured.
-    Backward-compatible with the v1.0–v1.14 signature
-    ``embed_sections(sections)`` — caching is opt-in via owner+name.
+    Index tools prepare outside the publication lock, then hand the batch to
+    DocStore so persistence and index publication share one critical section.
+    Cache scans and provider calls do not block other index writers.
     """
     provider = _get_provider()
     if not provider:
-        return sections
+        return None
 
     # jdoc#126: the header identity, which is the runtime's own name except
     # when an allow-listed model lets FastEmbed reuse a sentence-transformers
@@ -1006,8 +1003,10 @@ def embed_sections(
     chars = _embed_chars()
 
     cache_enabled = bool(owner and name)
+    previous_identity = None
     if cache_enabled:
         from . import cache as _cache  # local import to avoid circulars
+        previous_identity = _cache.identity(storage_path, owner, name)
         cached = _cache.load(
             storage_path, owner, name,
             provider=provider_name, model=model, dim=dim, embed_chars=chars,
@@ -1017,15 +1016,13 @@ def embed_sections(
 
     # First pass: split sections into cache-hits and misses.
     misses: list = []
-    miss_indices: list[int] = []
-    for i, sec in enumerate(sections):
-        k = _embed_cache_key(sec)
+    keys = [_embed_cache_key(sec, embed_chars=chars) for sec in sections]
+    for sec, k in zip(sections, keys):
         vec = cached.get(k) if k else None
         if vec:
             sec.embedding = vec
         else:
             misses.append(sec)
-            miss_indices.append(i)
 
     # Second pass: embed misses in one provider batch.
     embed_failed = False
@@ -1045,84 +1042,94 @@ def embed_sections(
             embed_failed = True
             _PROVIDER_ERRORS[_sig] = _describe(exc)
 
-    # Persist. jdoc#107: start from what is already on disk unless this pass
-    # is authoritative for the whole corpus.
-    #
-    # ⚠⚠ jdoc#109 corrects the claim that used to sit here — that `cached` is
-    # {} on rotation and so "this collapses back to a clean rewrite, so
-    # rotation still purges." It only purges when at least one section reaches
-    # this function. Hand it zero sections during a rotation and `entries` is
-    # empty, the guard below skips the write, and the stale sidecar survives
-    # under its OLD header with vectors of the wrong width.
-    #
-    # An empty write is therefore meaningful when the on-disk identity does not
-    # match: it is how the old vectors get purged. Only skip the write when
-    # there is nothing to say AND nothing stale to retract.
-    if cache_enabled and not prune:
-        # jdoc#141: when the sidecar on disk already carries THIS identity,
-        # the rewrite below would write back every cached row plus this
-        # pass's new ones. That is the same key set an append produces, at
-        # the cost of rewriting the whole file (5.6 s on a reporter's 279 MB
-        # sidecar). ⚠⚠ Only on a matching identity: on a rotation (#109) or
-        # a missing sidecar the rewrite is what retracts old vectors or
-        # writes the header, so those fall through unchanged. `prune` (#107)
-        # also falls through, because it must DROP rows.
-        from . import cache as _cache
-        # ⚠ `cached` non-empty too: a matching header whose body `load`
-        # could not read (or an empty file) is cheap to rewrite, and the
-        # rewrite repairs it where an append would build on top of it.
-        # `load` already returns {} on an identity mismatch, so today the
-        # identity check below is implied by `cached`. It stays as the
-        # backstop if `load` ever becomes tolerant of a mismatched header,
-        # and no test can make it decide anything until then.
-        if cached and _cache.identity_matches(
-            _cache.identity(storage_path, owner, name),
-            provider_name, model, dim, chars,
-        ):
-            rows = []
-            for sec in sections:
-                k = _embed_cache_key(sec)
-                vec = getattr(sec, "embedding", None)
-                if k and vec and cached.get(k) != list(vec):
-                    rows.append((k, list(vec)))
-            try:
-                _cache.append_rows(storage_path, owner, name, rows)
-            except Exception:
-                pass
-            return sections
+    if not cache_enabled:
+        return None
+    rows = {
+        key: list(sec.embedding) for sec, key in zip(sections, keys)
+        if key and getattr(sec, "embedding", None)
+    }
+    return EmbeddingBatch(
+        provider_name, model, dim, chars, previous_identity, rows,
+        [(key, vec) for key, vec in rows.items() if cached.get(key) != vec],
+        # A missing local header can mean the read-only legacy fallback was
+        # used (#146). Carry those rows into the owning destination on migration.
+        cached if previous_identity is None else {},
+        embed_failed,
+    )
 
-    if cache_enabled:
-        from . import cache as _cache
-        entries: dict = {} if prune else dict(cached)
-        for sec in sections:
-            k = _embed_cache_key(sec)
-            vec = getattr(sec, "embedding", None)
-            if k and vec:
-                entries[k] = list(vec)
-        stale_identity = False
-        if not entries and not embed_failed:
-            # ⚠⚠ `not embed_failed` is load-bearing. Purging on an empty pass is
-            # correct when the corpus genuinely produced no vectors, and is DATA
-            # LOSS when the provider merely threw: a transient outage during a
-            # rotation would delete the whole vector store, write the NEW header
-            # over it, and thereby convince the next run that nothing is stale.
-            # The loss would be permanent and silent — jdoc#107's exact shape.
-            # Leaving the old sidecar in place is recoverable: the vectors are
-            # the wrong width, which the query side now degrades and discloses.
-            stored = _cache.identity(storage_path, owner, name)
-            stale_identity = stored is not None and not _cache.identity_matches(
-                stored, provider_name, model, dim, chars
+
+def persist_embeddings(
+    batch: EmbeddingBatch, *, owner: str, name: str,
+    storage_path: Optional[str] = None, prune: bool = False,
+) -> Optional[dict]:
+    """Persist a prepared batch while the caller holds the publication lock.
+
+    Recheck identity and membership against the current sidecar, never a stale
+    snapshot. Return a skip reason so DocStore can suppress its inline-vector
+    safety net when these vectors must not be published.
+    """
+    from . import cache as _cache
+
+    current = _cache.identity(storage_path, owner, name)
+    matches = _cache.identity_matches(
+        current, batch.provider, batch.model, batch.dim, batch.embed_chars,
+    )
+    if current != batch.previous_identity and not matches:
+        return {
+            "reason": "identity_changed",
+            "detail": "Embedding identity changed while the batch was prepared",
+        }
+    if batch.failed:
+        return {"reason": "provider_error", "detail": "Previous sidecar preserved"}
+    try:
+        if matches and not prune:
+            # #141: changed-document writes remain append-only. Restore exact
+            # cache-hit keys too if an intervening compaction removed them.
+            _cache.append_rows(storage_path, owner, name, batch.new_rows)
+            _cache.append_entries(
+                storage_path, owner, name, entries=batch.rows.items(),
+                identity_if_new=(batch.provider, batch.model, batch.dim),
+                raise_on_error=True,
             )
-        if entries or stale_identity:
-            try:
+        else:
+            entries = {} if prune else dict(batch.legacy_rows)
+            entries.update(batch.rows)
+            # #109: a successful empty rotation may retract the old identity;
+            # a failed provider above must never do so.
+            if entries or (current is not None and not matches):
                 _cache.write(
-                    storage_path, owner, name,
-                    provider=provider_name, model=model, dim=dim,
-                    entries=list(entries.items()), embed_chars=chars,
+                    storage_path, owner, name, provider=batch.provider,
+                    model=batch.model, dim=batch.dim, entries=entries.items(),
+                    embed_chars=batch.embed_chars,
                 )
-            except Exception:
-                pass
+    except Exception as exc:
+        return {"reason": "write_error", "detail": str(exc)[:200]}
+    return None
 
+
+def embed_sections(
+    sections: list, *, owner: Optional[str] = None, name: Optional[str] = None,
+    storage_path: Optional[str] = None, prune: bool = False,
+) -> list:
+    """Attach and persist embeddings, preserving the standalone 1.x API.
+
+    Incremental calls merge by default (#107); only a complete corpus may
+    request ``prune=True``. Index tools use the two-phase API instead so the
+    sidecar write and index publication share one lock. This wrapper coordinates
+    its own write, but cannot cover a caller's later, separate index save.
+    """
+    batch = prepare_embeddings(
+        sections, owner=owner, name=name, storage_path=storage_path,
+    )
+    if batch is not None:
+        from ..storage.doc_store import DocStore
+        try:
+            with DocStore(base_path=storage_path)._index_write_lock(owner, name):
+                persist_embeddings(
+                    batch, owner=owner, name=name, storage_path=storage_path, prune=prune,
+                )
+        except OSError:
+            pass  # Preserve the standalone API's best-effort cache writes.
     return sections
 
 
