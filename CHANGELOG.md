@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed - batch section help identifies authored anchors
+
+The `section_ids` help for `get_sections`, `get_section_excerpts`, and `get_section_summaries` offered `doc.md#anchor` without identifying the required author-written explicit anchor. It now gives Markdown `{#id}` and Org `CUSTOM_ID` as examples and names `get_toc`, `search_sections`, and `get_document_outline` as sources of section IDs for ordinary headings. Existing ambiguity disclosures and per-entry correlation guidance are retained; retrieval behavior is unchanged. Fixes #230. Thanks to @mmashwani.
+
 ## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
 
 ### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)
