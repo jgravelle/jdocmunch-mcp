@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed - authored anchor references use consistent case matching
+
+Authored anchors now use the same case-insensitive lookup and duplicate grouping across formats. An Org `CUSTOM_ID` such as `Install` resolves as `notes.org#INSTALL` while retaining its authored spelling and stored section ID. Case-equivalent anchors in one document are disclosed together, in document order, and index diagnostics show the first heading's authored spelling. Duplicate-anchor advice now applies to every supported format. Fixes #232. Reported by @mmashwani.
+
 ## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
 
 ### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)
