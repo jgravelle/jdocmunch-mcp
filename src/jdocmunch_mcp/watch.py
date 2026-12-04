@@ -425,8 +425,16 @@ def _excluded_from_corpus(abs_path: str, root: str, gitignore_spec, extra_spec) 
         return False  # different drive; containment already checked upstream
     if rel.startswith(".."):
         return False
+    parts = rel.split("/")
     for spec in (gitignore_spec, extra_spec):
-        if spec is not None and spec.match_file(rel):
+        if spec is None:
+            continue
+        # Full discovery prunes ignored directories before seeing their files.
+        # Match each parent as a directory so the watcher makes the same choice.
+        for depth in range(1, len(parts)):
+            if spec.match_file("/".join(parts[:depth]) + "/"):
+                return True
+        if spec.match_file(rel):
             return True
     return False
 
