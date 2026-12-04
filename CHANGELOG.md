@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Automatic refresh honors ignored directory ancestors
+
+The watcher and PostToolUse refresh checked only the changed file against `.gitignore` and stored ignore patterns. With a rule such as `/_generated/*`, `_generated/run/reference.md` could be indexed even though full discovery skips its parent directory. Automatic refresh now checks directory ancestors as well as the changed file, so it prunes the same ignored directories as full discovery. A re-included directory can admit its descendants, but an ignored ancestor above it remains a barrier. Explicit-path indexing is unchanged. Fixes #224. Thanks to @mmashwani.
+
 ### Fixed - omitted-name refreshes retain named corpus exclusions (#226)
 
 An omitted-name refresh of a tree indexed under a custom name with ignore patterns
