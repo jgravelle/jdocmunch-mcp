@@ -18,7 +18,8 @@ from ..storage.doc_store import (
     reserved_index_name_suffix,
 )
 from ..summarizer import summarize_sections
-from ..embeddings import embed_sections, get_provider_name, should_embed
+from ..embeddings import get_provider_name, should_embed
+from ..embeddings.provider import prepare_embeddings
 from ._embedding_coverage import attach_embedding_coverage as _attach_embedding_coverage
 from ._constants import SKIP_PATTERNS, is_skipped_dot_dir
 
@@ -484,13 +485,14 @@ async def index_repo(
                     warnings.append(f"Failed to parse {path}")
 
             new_sections = summarize_sections(new_sections, use_ai=use_ai_summaries)
+            embedding_batch = None
             if use_embeddings:
                 # jdoc#107: owner/name were missing here, so the cache was
                 # disabled outright — every refresh re-embedded from scratch
                 # and the new vectors reached the sidecar only via the save
                 # safety net. Merge (no prune): `new_sections` is the changed
                 # documents, not the corpus.
-                new_sections = embed_sections(
+                embedding_batch = prepare_embeddings(
                     new_sections,
                     owner=owner, name=index_name, storage_path=storage_path,
                 )
@@ -501,6 +503,7 @@ async def index_repo(
             repo_mtimes = (
                 {dp: head_commit_date for dp in raw_subset} if head_commit_date else {}
             )
+            sidecar_skips: dict = {}
             updated = store.incremental_save(
                 owner=owner, name=index_name,
                 changed_files=changed, new_files=new, deleted_files=deleted,
@@ -508,6 +511,8 @@ async def index_repo(
                 file_mtimes=repo_mtimes,
                 head_sha=head_sha, source_dirty=False, sha_certified=sha_certified,
                 source_repo=source_repo_id,
+                embedding_batch=embedding_batch,
+                sidecar_skips=sidecar_skips,
             )
 
             latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -529,6 +534,8 @@ async def index_repo(
                 result, storage_path=storage_path, owner=owner,
                 name=index_name, index=updated, warnings=warnings,
             )
+            if sidecar_skips:
+                result["sidecars_skipped"] = sidecar_skips
             if warnings:
                 result["warnings"] = warnings
             if updated.head_sha:
@@ -565,17 +572,18 @@ async def index_repo(
             return {"success": False, "error": "No sections extracted"}
 
         all_sections = summarize_sections(all_sections, use_ai=use_ai_summaries)
+        embedding_batch = None
         if use_embeddings:
             # Full corpus in hand — authoritative, so prune stale vectors.
-            all_sections = embed_sections(
+            embedding_batch = prepare_embeddings(
                 all_sections,
                 owner=owner, name=index_name, storage_path=storage_path,
-                prune=True,
             )
 
         full_repo_mtimes = (
             {dp: head_commit_date for dp in raw_files} if head_commit_date else {}
         )
+        sidecar_skips: dict = {}
         saved = store.save_index(
             owner=owner,
             name=index_name,
@@ -586,6 +594,8 @@ async def index_repo(
             head_sha=head_sha,
             sha_certified=sha_certified,
             source_repo=source_repo_id,
+            embedding_batch=embedding_batch,
+            sidecar_skips=sidecar_skips,
         )
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -610,6 +620,8 @@ async def index_repo(
             result, storage_path=storage_path, owner=owner,
             name=index_name, index=saved, warnings=warnings,
         )
+        if sidecar_skips:
+            result["sidecars_skipped"] = sidecar_skips
         if saved.head_sha:
             result["head_sha"] = saved.head_sha
         if saved.repo_at_sha:

@@ -249,10 +249,32 @@ class TestWriterAndReaderAgree:
         assert "_emb_provider.sidecar_identity" in src
         assert "_emb_provider._provider_identity" not in src
 
-    def test_embed_sections_writes_the_alias(self):
-        import inspect
-        src = inspect.getsource(prov.embed_sections)
-        assert "sidecar_identity(" in src
+    def test_index_writer_persists_the_alias(self, tmp_path, monkeypatch):
+        import json
+        from jdocmunch_mcp.tools.index_local import index_local
+
+        class Provider:
+            def embed_texts(self, texts, task_type=None):
+                return [[0.1, 0.2, 0.3] for _ in texts]
+
+        monkeypatch.setenv("JDOCMUNCH_EMBEDDING_PROVIDER", "fastembed")
+        monkeypatch.setattr(prov, "_get_provider", lambda: Provider())
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        (docs / "guide.md").write_text("# Guide\n\nSynthetic alias content.\n")
+        storage = tmp_path / "store"
+        result = index_local(
+            str(docs), name="alias", storage_path=str(storage),
+            use_ai_summaries=False, use_embeddings=True,
+        )
+
+        assert result["success"] and result["embedding_coverage"] == 1.0, result
+        header = json.loads(
+            (storage / "local" / "alias.embeddings.jsonl").read_text().splitlines()[0]
+        )
+        assert (header["provider"], header["model"], header["dim"]) == (
+            "sentence-transformers", "all-MiniLM-L6-v2", None,
+        )
 
 
 # ---------------------------------------------------------------------------

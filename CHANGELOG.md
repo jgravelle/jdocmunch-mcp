@@ -16,6 +16,10 @@ indexes, do not block a separate plain request; stored-pattern settings mismatch
 still refuse. Fix for [#226](https://github.com/jgravelle/jdocmunch-mcp/issues/226),
 contributed by [@mmashwani](https://github.com/mmashwani).
 
+### Full refreshes compact embedding vectors
+
+A full-tree refresh that removed documents left their vectors in the embedding sidecar, so the sidecar did not shrink until a full rebuild. Eligible full-tree refreshes now compact the sidecar to live section keys; incomplete discovery or parsing does not authorize pruning. Local discovery now reports unreadable directories in `skip_counts.walk_error` and sets `coverage_complete: false`, instead of skipping them silently. `index_repo` and `index_file` responses can now carry `sidecars_skipped`. Fixes #225. Thanks to @mmashwani.
+
 ## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
 
 ### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)
