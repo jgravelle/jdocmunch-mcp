@@ -254,6 +254,8 @@ _INDEX_CACHE: "OrderedDict[tuple, DocIndex]" = OrderedDict()
 # counter, so a direct `_INDEX_CACHE.clear()` or a racing put can't skew it.
 _INDEX_CACHE_ESTIMATES: dict = {}
 _INDEX_CACHE_LOCK = threading.RLock()
+# Coordination lives only while a current cache key is being loaded.
+_INDEX_LOADS: dict[tuple, threading.Event] = {}
 #: Parsed-index bytes per monolith byte. Measured with tracemalloc on five
 #: real local indexes (0.5 to 111.6 MB files): 2.50x to 3.14x; #189 measured
 #: 2.52x and 2.84x by RSS on Linux. 3 errs toward evicting early.
@@ -302,6 +304,28 @@ def _stamp_load_provenance(index, index_path, mtime_ns: int):
             "Could not stamp load provenance", exc_info=True
         )
     return index
+
+
+@contextmanager
+def _index_load_slot(key: tuple):
+    """Share a cold load; waiting never holds the cache bookkeeping lock."""
+    with _INDEX_CACHE_LOCK:
+        pending = _INDEX_LOADS.get(key)
+        owns_load = pending is None
+        if owns_load:
+            pending = threading.Event()
+            _INDEX_LOADS[key] = pending
+    if not owns_load:
+        pending.wait()
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        # Failures and version refusals publish nothing, but must wake waiters.
+        with _INDEX_CACHE_LOCK:
+            _INDEX_LOADS.pop(key, None)
+            pending.set()
 
 
 def _index_cache_get(key: tuple):
@@ -1908,169 +1932,181 @@ class DocStore:
             index_path = self._index_path(owner, name)
         except ValueError:
             return None
-        if not index_path.exists():
-            return None
+        while True:
+            if not index_path.exists():
+                return None
 
-        mtime_ns = index_path.stat().st_mtime_ns
-        cache_key = (str(index_path), mtime_ns)
-        cached = _index_cache_get(cache_key)
-        if cached is not None:
-            return _stamp_load_provenance(cached, index_path, mtime_ns)
+            mtime_ns = index_path.stat().st_mtime_ns
+            cache_key = (str(index_path), mtime_ns)
+            cached = _index_cache_get(cache_key)
+            if cached is not None:
+                return _stamp_load_provenance(cached, index_path, mtime_ns)
 
-        with open(index_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+            with _index_load_slot(cache_key) as owns_load:
+                if not owns_load:
+                    # The owner may have failed, or a writer changed the file.
+                    # Re-read the path/mtime before deciding what can be reused.
+                    continue
+                if index_path.stat().st_mtime_ns != mtime_ns:
+                    continue
+                cached = _index_cache_get(cache_key)
+                if cached is not None:
+                    return _stamp_load_provenance(cached, index_path, mtime_ns)
 
-        stored_version = data.get("index_version", 1)
-        if stored_version != INDEX_VERSION:
-            # Version mismatch (older or newer): trigger full re-index.
-            return None
+                with open(index_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
 
-        index = DocIndex(
-            repo=data["repo"],
-            owner=data["owner"],
-            name=data["name"],
-            indexed_at=data["indexed_at"],
-            doc_paths=data["doc_paths"],
-            doc_types=data["doc_types"],
-            sections=data["sections"],
-            index_version=stored_version,
-            file_hashes=data.get("file_hashes", {}),
-            file_mtimes=data.get("file_mtimes", {}),
-            head_sha=data.get("head_sha"),
-            source_dirty=bool(data.get("source_dirty", False)),
-            sha_certified=bool(data.get("sha_certified", False)),
-            bm25_stats=data.get("bm25_stats", {}),
-            source_root=data.get("source_root", ""),
-            source_repo=data.get("source_repo", ""),
-            corpus_selection=data.get("corpus_selection", ""),
-            corpus_shape_patterns=list(data.get("corpus_shape_patterns") or []),
-            ocr_requested=bool(data.get("ocr_requested", False)),
-            worktree_lineage_key=data.get("worktree_lineage_key", ""),
-            repo_relative_root=data.get("repo_relative_root", ""),
-            corpus_identity_version=int(data.get("corpus_identity_version", 0) or 0),
-            reconciliation_state=data.get("reconciliation_state", ""),
-            coverage=data.get("coverage") or {},
-        )
+                stored_version = data.get("index_version", 1)
+                if stored_version != INDEX_VERSION:
+                    # Version mismatch (older or newer): trigger full re-index.
+                    return None
 
-        # Inject lazy content loader so search can score on body text (B1).
-        owner_str, name_str = owner, name
-        content_dir = self._content_dir(owner_str, name_str)
-        # jdoc#143: resolved once per loaded index, not once per section.
-        # A root that moves after this can only make reads REFUSE (the
-        # candidate no longer sits under it), never escape.
-        try:
-            resolved_root = content_dir.resolve()
-        except (OSError, ValueError):
-            resolved_root = None
-
-        # v1.145.5: a pass that reads every section -- the posting-index build
-        # on a cold search -- resolved the same few documents once per
-        # SECTION. `_loader.sweep()` lets one such pass reuse its own
-        # containment verdicts, one per document.
-        #
-        # ⚠⚠ THE MEMO LIVES FOR ONE SWEEP AND NOT ONE CALL LONGER, and that
-        # lifetime is the security argument. This loader is long-lived: the
-        # index it belongs to sits in the process-wide `_INDEX_CACHE` and is
-        # handed to every later tool call. A verdict kept on it would let a
-        # check taken before a symlink appeared in the content mirror
-        # authorise a read after it did. Outside a sweep every read resolves
-        # afresh.
-        #
-        # ⚠ Inside a sweep the window is WIDER than resolving per call: one
-        # verdict covers every later read of that document in the same build,
-        # not one open. A file swapped for a symlink mid-build can therefore
-        # feed its target's terms into the posting index for the rest of the
-        # build. What it can reach is posting-term membership, never text
-        # returned to a caller, and only until the build ends. A refusal is
-        # kept the same way, so a document already escaping when the build
-        # starts is refused for every one of its sections.
-        #
-        # The build is synchronous and `_sweep` ends it in a `finally`, which
-        # is what keeps one tool call's verdicts from another's reads on the
-        # event-loop thread. The memo is also thread-local, so `index_local`,
-        # which runs on a worker thread, never shares one.
-        _sweep_state = threading.local()
-
-        def _resolve(doc_path: str) -> Optional[Path]:
-            memo = getattr(_sweep_state, "memo", None)
-            if memo is None:
-                return self._safe_content_path(content_dir, doc_path, resolved_root)
-            if doc_path not in memo:
-                memo[doc_path] = self._safe_content_path(
-                    content_dir, doc_path, resolved_root
+                index = DocIndex(
+                    repo=data["repo"],
+                    owner=data["owner"],
+                    name=data["name"],
+                    indexed_at=data["indexed_at"],
+                    doc_paths=data["doc_paths"],
+                    doc_types=data["doc_types"],
+                    sections=data["sections"],
+                    index_version=stored_version,
+                    file_hashes=data.get("file_hashes", {}),
+                    file_mtimes=data.get("file_mtimes", {}),
+                    head_sha=data.get("head_sha"),
+                    source_dirty=bool(data.get("source_dirty", False)),
+                    sha_certified=bool(data.get("sha_certified", False)),
+                    bm25_stats=data.get("bm25_stats", {}),
+                    source_root=data.get("source_root", ""),
+                    source_repo=data.get("source_repo", ""),
+                    corpus_selection=data.get("corpus_selection", ""),
+                    corpus_shape_patterns=list(data.get("corpus_shape_patterns") or []),
+                    ocr_requested=bool(data.get("ocr_requested", False)),
+                    worktree_lineage_key=data.get("worktree_lineage_key", ""),
+                    repo_relative_root=data.get("repo_relative_root", ""),
+                    corpus_identity_version=int(data.get("corpus_identity_version", 0) or 0),
+                    reconciliation_state=data.get("reconciliation_state", ""),
+                    coverage=data.get("coverage") or {},
                 )
-            return memo[doc_path]
 
-        @contextmanager
-        def _sweep():
-            if getattr(_sweep_state, "memo", None) is not None:
-                yield  # nested: the outer sweep owns the memo
-                return
-            _sweep_state.memo = {}
-            try:
-                yield
-            finally:
-                _sweep_state.memo = None
+                # Inject lazy content loader so search can score on body text (B1).
+                owner_str, name_str = owner, name
+                content_dir = self._content_dir(owner_str, name_str)
+                # jdoc#143: resolved once per loaded index, not once per section.
+                # A root that moves after this can only make reads REFUSE (the
+                # candidate no longer sits under it), never escape.
+                try:
+                    resolved_root = content_dir.resolve()
+                except (OSError, ValueError):
+                    resolved_root = None
 
-        def _loader(doc_path: str, byte_start: int, byte_end: int) -> str:
-            if not doc_path or byte_end <= byte_start:
-                return ""
-            file_path = _resolve(doc_path)
-            if not file_path:
-                return ""
-            # No exists() probe: open() below raises OSError for a missing
-            # file, which the handler already turns into "".
-            try:
-                with open(file_path, "rb") as fh:
-                    fh.seek(byte_start)
-                    raw = fh.read(byte_end - byte_start)
-                return raw.decode("utf-8", errors="replace")
-            except OSError:
-                return ""
+                # v1.145.5: a pass that reads every section -- the posting-index build
+                # on a cold search -- resolved the same few documents once per
+                # SECTION. `_loader.sweep()` lets one such pass reuse its own
+                # containment verdicts, one per document.
+                #
+                # ⚠⚠ THE MEMO LIVES FOR ONE SWEEP AND NOT ONE CALL LONGER, and that
+                # lifetime is the security argument. This loader is long-lived: the
+                # index it belongs to sits in the process-wide `_INDEX_CACHE` and is
+                # handed to every later tool call. A verdict kept on it would let a
+                # check taken before a symlink appeared in the content mirror
+                # authorise a read after it did. Outside a sweep every read resolves
+                # afresh.
+                #
+                # ⚠ Inside a sweep the window is WIDER than resolving per call: one
+                # verdict covers every later read of that document in the same build,
+                # not one open. A file swapped for a symlink mid-build can therefore
+                # feed its target's terms into the posting index for the rest of the
+                # build. What it can reach is posting-term membership, never text
+                # returned to a caller, and only until the build ends. A refusal is
+                # kept the same way, so a document already escaping when the build
+                # starts is refused for every one of its sections.
+                #
+                # The build is synchronous and `_sweep` ends it in a `finally`, which
+                # is what keeps one tool call's verdicts from another's reads on the
+                # event-loop thread. The memo is also thread-local, so `index_local`,
+                # which runs on a worker thread, never shares one.
+                _sweep_state = threading.local()
 
-        _loader.sweep = _sweep
-        index._content_loader = _loader
-        # jdoc#75: point the index at its embeddings sidecar so vectors can
-        # rehydrate lazily on first semantic use (see _rehydrate_embeddings).
-        # Prefer the sidecar co-located with this monolith; fall back to the
-        # default-root location that embed_sections writes to when it was called
-        # with storage_path=None (its _cache_path ignores DOC_INDEX_PATH).
-        try:
-            from ..embeddings.cache import _cache_path as _emb_cache_path
-            co_located = _emb_cache_path(str(self.base_path), owner_str, name_str)
-            if co_located.exists():
-                index._embeddings_sidecar = str(co_located)
-            else:
-                # jdoc#146: the HOME root by name, not `_emb_cache_path(None)`,
-                # which now follows DOC_INDEX_PATH. Vectors a CLI run wrote
-                # under the home root before #146 are found here until the
-                # next embed pass rewrites them next to the monolith.
-                from .paths import home_root as _home_root
-                default_root = _emb_cache_path(str(_home_root()), owner_str, name_str)
-                index._embeddings_sidecar = str(
-                    default_root if default_root.exists() else co_located
-                )
-        except Exception:
-            index._embeddings_sidecar = None
-        # v1.146.0: point the index at its posting-row sidecar the same way, so
-        # the first search can load term rows instead of re-tokenizing every
-        # body. Absent file => the attribute still points at where it WOULD be
-        # and `posting_cache.load_path` returns None, i.e. today's rebuild.
-        try:
-            from ..retrieval.posting_cache import _path as _postings_path
-            index._postings_sidecar = str(
-                _postings_path(str(self.base_path), owner_str, name_str)
-            )
-        except Exception as exc:
-            # Not silent: a path that cannot be built means every cold search
-            # on this index rebuilds, and the log is where that shows up.
-            import logging
-            logging.getLogger(__name__).debug(
-                "posting cache: no sidecar path for %s/%s (%s)", owner_str, name_str, exc
-            )
-            index._postings_sidecar = None
-        _index_cache_put(cache_key, index)
-        return _stamp_load_provenance(index, index_path, mtime_ns)
+                def _resolve(doc_path: str) -> Optional[Path]:
+                    memo = getattr(_sweep_state, "memo", None)
+                    if memo is None:
+                        return self._safe_content_path(content_dir, doc_path, resolved_root)
+                    if doc_path not in memo:
+                        memo[doc_path] = self._safe_content_path(
+                            content_dir, doc_path, resolved_root
+                        )
+                    return memo[doc_path]
+
+                @contextmanager
+                def _sweep():
+                    if getattr(_sweep_state, "memo", None) is not None:
+                        yield  # nested: the outer sweep owns the memo
+                        return
+                    _sweep_state.memo = {}
+                    try:
+                        yield
+                    finally:
+                        _sweep_state.memo = None
+
+                def _loader(doc_path: str, byte_start: int, byte_end: int) -> str:
+                    if not doc_path or byte_end <= byte_start:
+                        return ""
+                    file_path = _resolve(doc_path)
+                    if not file_path:
+                        return ""
+                    # No exists() probe: open() below raises OSError for a missing
+                    # file, which the handler already turns into "".
+                    try:
+                        with open(file_path, "rb") as fh:
+                            fh.seek(byte_start)
+                            raw = fh.read(byte_end - byte_start)
+                        return raw.decode("utf-8", errors="replace")
+                    except OSError:
+                        return ""
+
+                _loader.sweep = _sweep
+                index._content_loader = _loader
+                # jdoc#75: point the index at its embeddings sidecar so vectors can
+                # rehydrate lazily on first semantic use (see _rehydrate_embeddings).
+                # Prefer the sidecar co-located with this monolith; fall back to the
+                # default-root location that embed_sections writes to when it was called
+                # with storage_path=None (its _cache_path ignores DOC_INDEX_PATH).
+                try:
+                    from ..embeddings.cache import _cache_path as _emb_cache_path
+                    co_located = _emb_cache_path(str(self.base_path), owner_str, name_str)
+                    if co_located.exists():
+                        index._embeddings_sidecar = str(co_located)
+                    else:
+                        # jdoc#146: the HOME root by name, not `_emb_cache_path(None)`,
+                        # which now follows DOC_INDEX_PATH. Vectors a CLI run wrote
+                        # under the home root before #146 are found here until the
+                        # next embed pass rewrites them next to the monolith.
+                        from .paths import home_root as _home_root
+                        default_root = _emb_cache_path(str(_home_root()), owner_str, name_str)
+                        index._embeddings_sidecar = str(
+                            default_root if default_root.exists() else co_located
+                        )
+                except Exception:
+                    index._embeddings_sidecar = None
+                # v1.146.0: point the index at its posting-row sidecar the same way, so
+                # the first search can load term rows instead of re-tokenizing every
+                # body. Absent file => the attribute still points at where it WOULD be
+                # and `posting_cache.load_path` returns None, i.e. today's rebuild.
+                try:
+                    from ..retrieval.posting_cache import _path as _postings_path
+                    index._postings_sidecar = str(
+                        _postings_path(str(self.base_path), owner_str, name_str)
+                    )
+                except Exception as exc:
+                    # Not silent: a path that cannot be built means every cold search
+                    # on this index rebuilds, and the log is where that shows up.
+                    import logging
+                    logging.getLogger(__name__).debug(
+                        "posting cache: no sidecar path for %s/%s (%s)", owner_str, name_str, exc
+                    )
+                    index._postings_sidecar = None
+                _index_cache_put(cache_key, index)
+                return _stamp_load_provenance(index, index_path, mtime_ns)
 
     def detect_changes(
         self,

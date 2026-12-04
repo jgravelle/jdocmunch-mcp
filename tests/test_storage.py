@@ -2,7 +2,6 @@
 
 import threading
 import pytest
-import tempfile
 from pathlib import Path
 
 from jdocmunch_mcp.parser import parse_file
@@ -404,3 +403,274 @@ class TestIncrementalIndexing:
         content = store.get_section_content("test", "repo", sec_c["id"], _index=index)
         assert content is not None
         assert "Brand new section" in content
+
+
+def _run_index_load_observation(case, tmp_path):
+    """Run each coordination scenario in its own process-owned cache."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from jdocmunch_mcp.storage import doc_store
+
+    source = Path(doc_store.__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env.update(
+        PYTHONPATH=str(source),
+        PYTHONDONTWRITEBYTECODE="1",
+        DOC_INDEX_PATH=str(tmp_path / "store"),
+        JDOCMUNCH_INDEX_CACHE_TTL="0",
+        JDOCMUNCH_SHARE_SAVINGS="0",
+        JDOCMUNCH_PERF_TELEMETRY="0",
+        JDOCMUNCH_DISABLE_STALENESS_CHECK="1",
+    )
+    command = (
+        "import runpy,sys; "
+        "scope=runpy.run_path(sys.argv[1]); "
+        "scope['_observe_index_loads'](sys.argv[2],sys.argv[3])"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", command, str(Path(__file__).resolve()),
+         case, str(tmp_path)],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=25,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+def _observe_index_loads(case, directory):
+    """Observe real loads; hooks control scheduling and never replace results."""
+    import asyncio
+    import builtins
+    import json
+    import os
+    from jdocmunch_mcp.storage import doc_store
+
+    root = Path(directory)
+    docs = root / "docs"
+    docs.mkdir()
+    original_text = "# Original\n\nOriginal body.\n"
+    (docs / "README.md").write_bytes(original_text.encode("utf-8"))
+    store = DocStore(str(root / "store"))
+    target = root / "store" / "local" / "shared.json"
+
+    def save(text):
+        store.save_index(
+            "local", "shared",
+            parse_file(text, "README.md", "local/shared"),
+            {"README.md": text}, {".md": 1},
+            source_root=str(docs), corpus_selection="full",
+        )
+
+    save(original_text)
+    # Keep legacy home-root lookup out of this process-owned fixture.
+    (target.parent / "shared.embeddings.jsonl").write_text("", encoding="utf-8")
+    if case == "rejection":
+        data = json.loads(target.read_text(encoding="utf-8"))
+        data["index_version"] = -1
+        target.write_text(json.dumps(data), encoding="utf-8")
+
+    owner_decoded = threading.Event()
+    waiter_ready = threading.Event()
+    release_owner = threading.Event()
+    release_waiter = threading.Event()
+    owner_done = threading.Event()
+    waiter_done = threading.Event()
+    controls = {
+        owner_decoded, waiter_ready, release_owner, release_waiter,
+        owner_done, waiter_done,
+    }
+    context = threading.local()
+    main_thread = threading.get_ident()
+    decodes = []
+    loaded = []
+    errors = []
+    returns = {}
+    synchronization = {}
+    real_json_load = json.load
+    real_open = builtins.open
+    real_load_index = doc_store.DocStore.load_index
+    real_wait = threading.Event.wait
+
+    def observed_wait(event, *args, **kwargs):
+        if getattr(context, "role", None) == "waiter" and event not in controls:
+            waiter_ready.set()
+        return real_wait(event, *args, **kwargs)
+
+    def observed_open(path, *args, **kwargs):
+        if (
+            case == "generation"
+            and getattr(context, "role", None) == "waiter"
+            and isinstance(path, (str, Path))
+            and Path(path).resolve() == target.resolve()
+        ):
+            waiter_ready.set()
+            if not release_waiter.wait(5):
+                raise RuntimeError("waiter open was not released")
+        return real_open(path, *args, **kwargs)
+
+    def observed_json_load(fp, *args, **kwargs):
+        role = getattr(context, "role", None)
+        if role is None or Path(getattr(fp, "name", "")).resolve() != target.resolve():
+            return real_json_load(fp, *args, **kwargs)
+        position = fp.tell()
+        value = real_json_load(fp, *args, **kwargs)
+        decodes.append({"role": role, "bytes": fp.tell() - position})
+        if role == "owner":
+            if case == "generation":
+                # The decode is complete; do not hold a Windows replace lock.
+                fp.close()
+            owner_decoded.set()
+            if not release_owner.wait(5):
+                raise RuntimeError("owner decode was not released")
+        else:
+            waiter_ready.set()
+        return value
+
+    def observed_load_index(self, owner, name):
+        if (owner, name) != ("local", "shared"):
+            return real_load_index(self, owner, name)
+        previous = getattr(context, "role", None)
+        context.role = (
+            "waiter" if (
+                threading.get_ident() == main_thread
+                if case == "sharing"
+                else threading.current_thread().name == "cache-waiter"
+            ) else "owner"
+        )
+        try:
+            value = real_load_index(self, owner, name)
+            loaded.append({
+                "role": context.role,
+                "identity": id(value) if value is not None else None,
+                "titles": sorted({s["title"] for s in value.sections}) if value else [],
+            })
+            return value
+        finally:
+            context.role = previous
+
+    def load(role, done):
+        try:
+            value = store.load_index("local", "shared")
+            returns[role] = value is None
+        except Exception as exc:
+            errors.append(type(exc).__name__ + ": " + str(exc))
+        finally:
+            done.set()
+
+    def release_when_waiter_arrives():
+        synchronization["owner"] = owner_decoded.wait(5)
+        synchronization["waiter"] = waiter_ready.wait(5)
+        release_owner.set()
+
+    async def public_calls():
+        from jdocmunch_mcp import server
+
+        args = {
+            "path": str(docs), "name": "shared",
+            "use_ai_summaries": False, "use_embeddings": False,
+        }
+        task = asyncio.create_task(server.call_tool("index_local", args))
+        try:
+            if not await asyncio.to_thread(owner_decoded.wait, 5):
+                raise RuntimeError("public refresh did not decode the target")
+            listing = await server.call_tool(
+                "list_docs", {"repo": "local/shared", "limit": 1},
+            )
+            refresh = await asyncio.wait_for(task, 10)
+            listing_data = json.loads(listing[0].text)
+            refresh_data = json.loads(refresh[0].text)
+            returns["public_success"] = (
+                refresh_data.get("success") is True
+                and listing_data.get("doc_count") == 1
+            )
+        finally:
+            release_owner.set()
+            if not task.done():
+                await asyncio.wait_for(asyncio.shield(task), 5)
+
+    json.load = observed_json_load
+    builtins.open = observed_open
+    doc_store.DocStore.load_index = observed_load_index
+    threading.Event.wait = observed_wait
+    threads = []
+    try:
+        if case == "sharing":
+            coordinator = threading.Thread(
+                target=release_when_waiter_arrives, daemon=True,
+                name="load-coordinator",
+            )
+            threads.append(coordinator)
+            coordinator.start()
+            asyncio.run(public_calls())
+            coordinator.join(5)
+        else:
+            owner = threading.Thread(
+                target=load, args=("owner", owner_done),
+                name="cache-owner", daemon=True,
+            )
+            waiter = threading.Thread(
+                target=load, args=("waiter", waiter_done),
+                name="cache-waiter", daemon=True,
+            )
+            threads.extend([owner, waiter])
+            owner.start()
+            synchronization["owner"] = owner_decoded.wait(5)
+            waiter.start()
+            synchronization["waiter"] = waiter_ready.wait(5)
+            if case == "generation":
+                previous_mtime = target.stat().st_mtime_ns
+                save("# Updated\n\nA newly published generation.\n")
+                published = target.stat()
+                os.utime(target, ns=(
+                    published.st_atime_ns,
+                    max(published.st_mtime_ns, previous_mtime + 2_000_000_000),
+                ))
+                assert target.stat().st_mtime_ns > previous_mtime
+            release_waiter.set()
+            release_owner.set()
+            owner.join(5)
+            waiter.join(5)
+    finally:
+        release_waiter.set()
+        release_owner.set()
+        json.load = real_json_load
+        builtins.open = real_open
+        doc_store.DocStore.load_index = real_load_index
+        threading.Event.wait = real_wait
+    print(json.dumps({
+        "case": case, "synchronization": synchronization,
+        "decodes": decodes, "loaded": loaded, "returns": returns,
+        "errors": errors, "owner_done": owner_done.is_set(),
+        "waiter_done": waiter_done.is_set(),
+    }))
+
+
+class TestConcurrentIndexLoads:
+    def test_public_cold_calls_share_one_complete_index(self, tmp_path):
+        observed = _run_index_load_observation("sharing", tmp_path)
+        assert observed["errors"] == []
+        assert all(observed["synchronization"].values()), observed
+        assert observed["returns"]["public_success"], observed
+        identities = {r["identity"] for r in observed["loaded"]}
+        assert (len(observed["decodes"]), len(identities)) == (1, 1), observed
+
+    def test_waiter_settles_when_version_is_rejected(self, tmp_path):
+        observed = _run_index_load_observation("rejection", tmp_path)
+        assert all(observed["synchronization"].values()), observed
+        assert observed["errors"] == []
+        assert observed["decodes"], observed
+        assert (
+            observed["owner_done"], observed["waiter_done"],
+            observed["returns"].get("owner"), observed["returns"].get("waiter"),
+        ) == (True, True, True, True), observed
+
+    def test_waiter_reads_generation_published_while_it_waits(self, tmp_path):
+        observed = _run_index_load_observation("generation", tmp_path)
+        assert all(observed["synchronization"].values()), observed
+        assert observed["errors"] == []
+        assert observed["owner_done"] and observed["waiter_done"], observed
+        waiter = [r for r in observed["loaded"] if r["role"] == "waiter"][-1]
+        assert "Updated" in waiter["titles"], observed
+        assert "Original" not in waiter["titles"], observed

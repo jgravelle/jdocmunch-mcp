@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed - concurrent reads share one cold document index load
+
+When a refresh and a document listing request the same cold index together,
+they now share one complete load instead of decoding it separately. Other
+index keys can load independently. Waiters retry after a rejected load and
+recheck the existing path/mtime cache key before reuse. Cache expiry settings,
+retention limits and response formats retain their existing behavior. Fixes #236. Reported by @mmashwani.
+
 ## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
 
 ### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)
