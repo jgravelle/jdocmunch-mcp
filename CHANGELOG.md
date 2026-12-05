@@ -28,6 +28,14 @@ The `section_ids` help for `get_sections`, `get_section_excerpts`, and `get_sect
 
 Authored anchors now use the same case-insensitive lookup and duplicate grouping across formats. An Org `CUSTOM_ID` such as `Install` resolves as `notes.org#INSTALL` while retaining its authored spelling and stored section ID. Case-equivalent anchors in one document are disclosed together, in document order, and index diagnostics show the first heading's authored spelling. Duplicate-anchor advice now applies to every supported format. Fixes #232. Reported by @mmashwani.
 
+### Changed - concurrent reads share one cold document index load
+
+When a refresh and a document listing request the same cold index together,
+they now share one complete load instead of decoding it separately. Other
+index keys can load independently. Waiters retry after a rejected load and
+recheck the existing path/mtime cache key before reuse. Cache expiry settings,
+retention limits and response formats retain their existing behavior. Fixes #236. Reported by @mmashwani.
+
 ## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
 
 ### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)
