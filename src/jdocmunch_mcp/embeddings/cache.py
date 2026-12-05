@@ -362,10 +362,12 @@ def append_entries(
     *,
     entries: Iterable[tuple[str, list]],
     identity_if_new: tuple[str, str, Optional[int]],
+    raise_on_error: bool = False,
 ) -> int:
     """Add vectors to a sidecar WITHOUT rewriting what is already there.
 
-    Returns the number of entries actually written.
+    Returns the number of entries actually written. The publication owner uses
+    ``raise_on_error`` to distinguish a failed restore from an existing key.
 
     ⚠ Unlike :func:`write`, this never removes anything and never touches an
     existing header — the caller may not know the true provider identity
@@ -403,6 +405,8 @@ def append_entries(
                         if isinstance(h, str):
                             existing.add(h)
             except OSError:
+                if raise_on_error:
+                    raise
                 return 0
 
         pending = [
@@ -424,6 +428,8 @@ def append_entries(
                     fh.write(json.dumps({"hash": h, "vector": vec}) + "\n")
         except OSError:
             _memo_drop(path)
+            if raise_on_error:
+                raise
             return 0
         # `existing` is complete on every path that reaches here: from the
         # memo, from the full scan above, or empty because there was no file.
@@ -490,3 +496,45 @@ def purge(base_path: Optional[str], owner: str, name: str) -> bool:
         except OSError:
             return False
     return False
+
+
+def compact(base_path: Optional[str], owner: str, name: str,
+            live_hashes: set[str]) -> None:
+    """Retain the owning sidecar's header and live rows without re-encoding.
+
+    The caller holds the index publication lock and supplies the complete
+    published population. Never follow the legacy read fallback: it may belong
+    to another index. Duplicate rows and exact salted keys retain their order,
+    since the cache and query readers resolve duplicates differently.
+
+    Memory is bounded by the supplied hash set and one JSONL row. A failed
+    stream or replace leaves the original sidecar intact and raises to the
+    publication owner, which reports skipped reclamation.
+    """
+    path = _cache_path(base_path, owner, name)
+    with _CACHE_LOCK:
+        if not path.exists():
+            return
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        try:
+            with path.open("rb") as source, tmp_path.open("wb") as target:
+                for raw in source:
+                    try:
+                        entry = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    key = entry.get("hash")
+                    if entry.get("_header") is True or (
+                        isinstance(key, str)
+                        and key.rsplit("#", 1)[0] in live_hashes
+                    ):
+                        target.write(raw)
+            tmp_path.replace(path)
+            _memo_drop(path)
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
