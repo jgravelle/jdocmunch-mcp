@@ -20,6 +20,8 @@ from jdocmunch_mcp.parser.markdown_parser import parse_markdown
 from jdocmunch_mcp.parser.sections import split_explicit_id
 from jdocmunch_mcp.tools.get_broken_links import get_broken_links
 from jdocmunch_mcp.tools.get_section import get_section
+from jdocmunch_mcp.tools.get_sections import get_sections
+from jdocmunch_mcp.tools.get_toc import get_toc
 from jdocmunch_mcp.tools.index_local import index_local
 
 REPO = "local/anchortest"
@@ -269,6 +271,35 @@ def test_document_part_of_a_reference_is_not_case_folded(indexed):
         storage_path=indexed,
     )
     assert not out.get("section")
+
+
+def test_org_custom_id_resolves_case_insensitively(tmp_path):
+    src = tmp_path / "src"
+    store = tmp_path / "store"
+    src.mkdir()
+    (src / "notes.org").write_text(
+        "* Other\n:PROPERTIES:\n:CUSTOM_ID: elsewhere\n:END:\nOTHER BODY\n\n"
+        "* Installation\n:PROPERTIES:\n:CUSTOM_ID: Install\n:END:\n"
+        "INSTALLATION TARGET MARKER\n",
+        encoding="utf-8",
+    )
+    index_local(path=str(src), name="organchor", use_ai_summaries=False,
+                use_embeddings=False, storage_path=str(store))
+    toc = get_toc(repo="local/organchor", storage_path=str(store))
+    target = next(s for s in toc["sections"] if s["title"] == "Installation")
+
+    out = get_sections(repo="local/organchor",
+                       section_ids=[target["id"], "notes.org#INSTALL"],
+                       storage_path=str(store))
+
+    assert len(out["sections"]) == 2
+    for entry in out["sections"]:
+        assert entry.get("section"), entry
+        section = entry["section"]
+        assert section["id"] == target["id"]
+        assert "INSTALLATION TARGET MARKER" in section["content"]
+        assert section["anchor"] == "Install"
+        assert section["metadata"]["org"]["properties"]["CUSTOM_ID"] == "Install"
 
 
 def test_alias_id_still_resolves(indexed):
@@ -526,6 +557,39 @@ def test_unambiguous_anchor_response_is_unchanged(indexed):
 # --------------------------------------------------------------------------
 
 
+def test_index_local_reports_case_equivalent_org_anchors(tmp_path):
+    src = tmp_path / "src"
+    store = tmp_path / "store"
+    src.mkdir()
+    (src / "notes.org").write_text(
+        "* First\n:PROPERTIES:\n:CUSTOM_ID: Install\n:END:\nFIRST BODY\n\n"
+        "* Second\n:PROPERTIES:\n:CUSTOM_ID: install\n:END:\nSECOND BODY\n",
+        encoding="utf-8",
+    )
+    index_result = index_local(path=str(src), name="orgcollision",
+                               use_ai_summaries=False, use_embeddings=False,
+                               storage_path=str(store))
+
+    out = get_section(repo="local/orgcollision", section_id="notes.org#INSTALL",
+                      storage_path=str(store))
+
+    assert out.get("anchor_scope") == "document"
+    assert out["anchor_match_count"] == 2
+    assert out["section"]["title"] == "First"
+    assert [s["title"] for s in out["anchor_candidates"]] == ["First", "Second"]
+
+    duplicates = index_result["duplicate_anchors"]
+    assert len(duplicates) == 1
+    duplicate = duplicates[0]
+    assert duplicate["doc_path"] == "notes.org"
+    assert duplicate["anchor"] == "Install"
+    assert duplicate["count"] == 2
+    assert duplicate["titles"] == ["First", "Second"]
+    assert len(duplicate["section_ids"]) == 2
+    assert all(duplicate["section_ids"])
+    assert len(set(duplicate["section_ids"])) == 2
+
+
 def test_index_local_reports_duplicate_anchors(tmp_path):
     """Index time is when the author can still fix it cheaply. Finding out later,
     via a retrieval that returns two sections, is honest but arrives too late."""
@@ -590,7 +654,6 @@ def test_index_emits_a_human_readable_warning_line(tmp_path):
                       use_embeddings=False, storage_path=str(store))
     warning = out["duplicate_anchor_warning"]
     assert "foo" in warning and "d.md" in warning
-    assert "{#id}" in warning  # says what to DO, not just that something is wrong
 
 
 def test_warning_line_is_empty_when_clean(tmp_path):

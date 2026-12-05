@@ -19,7 +19,7 @@ from ..parser.office import (
 from ..storage import DocStore
 from ..storage.doc_store import normalize_commit_sha
 from ..summarizer import summarize_sections
-from ..embeddings import embed_sections
+from ..embeddings.provider import prepare_embeddings
 from ._embedding_coverage import attach_embedding_coverage as _attach_embedding_coverage
 from ._git import local_git_head, local_git_paths_dirty, local_git_paths_tracked
 
@@ -356,6 +356,7 @@ def index_file(
     )
 
     # Preserve embedding parity: if the existing index has embeddings, embed new sections too.
+    embedding_batch = None
     if index is not None and index._has_embeddings():
         # jdoc#107: owner/name were missing, so the cache was disabled and the
         # vectors were persisted only by the save safety net — which used to
@@ -363,12 +364,13 @@ def index_file(
         # this path produced was silently discarded, and this is the
         # PostToolUse auto-reindex path, so it ran on every doc edit. Merge,
         # never prune: one file is never authoritative for the corpus.
-        new_sections = embed_sections(
+        embedding_batch = prepare_embeddings(
             new_sections,
             owner=owner, name=name, storage_path=storage_path,
         )
 
     # Use incremental_save to update just this file
+    sidecar_skips: dict = {}
     updated = store.incremental_save(
         owner=owner,
         name=name,
@@ -386,6 +388,8 @@ def index_file(
         source_dirty=source_dirty,
         sha_certified=sha_certified,
         source_root=str(source_root),
+        embedding_batch=embedding_batch,
+        sidecar_skips=sidecar_skips,
         **({"ocr_requested": ocr_requested} if ocr is not None else {}),
     )
 
@@ -404,6 +408,8 @@ def index_file(
         "exit_code": 0,
         "_meta": {"latency_ms": latency_ms},
     }
+    if sidecar_skips:
+        result["sidecars_skipped"] = sidecar_skips
     # jdoc#107: this path fires from the PostToolUse hook on every doc edit,
     # so it is where a coverage collapse would be noticed first.
     _attach_embedding_coverage(

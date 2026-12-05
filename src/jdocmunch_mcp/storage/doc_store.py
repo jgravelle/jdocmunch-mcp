@@ -5,6 +5,7 @@ import functools
 import inspect
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -16,7 +17,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from ..embeddings.provider import EmbeddingBatch
 
 try:
     import fcntl  # POSIX advisory file locks (cross-process)
@@ -29,7 +33,7 @@ except ImportError:  # pragma: no cover - non-Windows
 
 from ..embeddings import embed_query, cosine_similarity
 
-from ..parser.sections import SAFE_ANCHOR_ID_RE, names_with_more
+from ..parser.sections import SAFE_ANCHOR_ID_RE, names_with_more, normalize_anchor
 
 INDEX_VERSION = 3
 
@@ -723,15 +727,14 @@ class DocIndex:
         for sec in self.sections:
             for alias in sec.get("alias_ids") or ():
                 self._section_index.setdefault(alias, sec)
-        # (doc_path, anchor) -> [section, ...] in document order. A list, not a
-        # single section: the same id may be written twice in one document, and
-        # collapsing that here would discard the evidence a caller needs to be
-        # told about it.
+        # (doc_path, normalized anchor) -> original sections in document order.
+        # A list, not a single section: the same anchor may be written twice in
+        # one document. Keep every member so callers can see the ambiguity.
         self._anchor_index: dict = {}
         for sec in self.sections:
             anchor = sec.get("anchor")
             if anchor:
-                key = (sec.get("doc_path", ""), anchor)
+                key = (sec.get("doc_path", ""), normalize_anchor(anchor))
                 self._anchor_index.setdefault(key, []).append(sec)
         # Lazy content loader injected by DocStore.load_index. Signature:
         #   loader(doc_path: str, byte_start: int, byte_end: int) -> str
@@ -904,7 +907,7 @@ class DocIndex:
         if not ref or "#" not in ref:
             return None
         doc_part, _, anchor = ref.rpartition("#")
-        anchor = anchor.strip().lower()
+        anchor = normalize_anchor(anchor)
         if not anchor or not SAFE_ANCHOR_ID_RE.match(anchor):
             return None
         doc_part = doc_part.strip().replace("\\", "/").strip()
@@ -1476,6 +1479,29 @@ class DocStore:
         except Exception:
             pass  # best-effort; never fail a save over the sidecar safety net
 
+    def _persist_embedding_batch(self, owner, name, batch, sections,
+                                 prune, sidecar_skips):
+        if batch is None:
+            return None, False
+        from ..embeddings.provider import persist_embeddings
+        skipped = persist_embeddings(
+            batch, owner=owner, name=name, storage_path=str(self.base_path), prune=prune,
+        )
+        invalid = False
+        if skipped:
+            invalid = skipped["reason"] == "identity_changed"
+            # The safety net is suppressed for every skip. Valid cached hits
+            # still feed derived semantic neighbors after a failed rebuild.
+            if invalid:
+                for section in sections:
+                    section.embedding = None
+            if sidecar_skips is not None:
+                sidecar_skips["embeddings"] = skipped
+            logging.getLogger(__name__).warning(
+                "Embedding persistence skipped for %s/%s: %s", owner, name, skipped,
+            )
+        return skipped, invalid
+
     def _write_summary(self, owner: str, name: str, index: "DocIndex") -> None:
         """Persist a tiny summary next to the monolith so list_repos never has to
         json-parse the whole index just to take two ``len()``s (jdoc#77).
@@ -1839,8 +1865,13 @@ class DocStore:
         corpus_identity_version: int = 0,
         reconciliation_state: str = "",
         coverage: Optional[dict] = None,
+        embedding_batch: Optional["EmbeddingBatch"] = None,
+        sidecar_skips: Optional[dict] = None,
     ) -> "DocIndex":
         """Save index and raw files to storage atomically."""
+        embedding_skipped, _ = self._persist_embedding_batch(
+            owner, name, embedding_batch, sections, True, sidecar_skips,
+        )
         if file_hashes is None:
             file_hashes = {fp: _file_hash(c) for fp, c in raw_files.items()}
 
@@ -1899,7 +1930,8 @@ class DocStore:
         # temp file; the cross-process lock serializes the replace itself.
         # jdoc#75: make sure the vectors we're about to strip from the monolith
         # are recoverable from the sidecar before we overwrite it.
-        self._ensure_sidecar_from_sections(owner, name, index.sections)
+        if not embedding_skipped:
+            self._ensure_sidecar_from_sections(owner, name, index.sections)
         tmp_path = index_path.with_name(f"{index_path.name}.{os.getpid()}.tmp")
         with open(tmp_path, "w", encoding="utf-8") as f:
             # jdoc#75: compact separators -- indent=2 inflated the monolith to
@@ -2163,6 +2195,9 @@ class DocStore:
         reconciliation_state=_UNSET,
         coverage=_UNSET,
         content_sink: Optional[dict] = None,
+        embedding_batch: Optional["EmbeddingBatch"] = None,
+        compact_embeddings: bool = False,
+        sidecar_skips: Optional[dict] = None,
     ) -> Optional["DocIndex"]:
         """Incrementally update an existing index.
 
@@ -2179,12 +2214,21 @@ class DocStore:
         if not index:
             return None
 
+        embedding_skipped, embeddings_invalid = self._persist_embedding_batch(
+            owner, name, embedding_batch, new_sections, False, sidecar_skips,
+        )
+
         # Drop sections belonging to deleted or changed files
         files_to_remove = set(deleted_files) | set(changed_files)
         kept_sections = [s for s in index.sections if s.get("doc_path") not in files_to_remove]
 
         # Merge in new sections
         all_section_dicts = kept_sections + [s.to_dict() for s in new_sections]
+        if embeddings_invalid:
+            all_section_dicts = [
+                {k: v for k, v in section.items() if k != "embedding"}
+                for section in all_section_dicts
+            ]
 
         # Recompute doc_types from surviving + new sections
         seen: dict = {}
@@ -2379,7 +2423,8 @@ class DocStore:
         # Save atomically (per-PID temp + retried replace; see save_index)
         index_path = self._index_path(owner, name)
         # jdoc#75: sidecar safety net before stripping vectors from the monolith.
-        self._ensure_sidecar_from_sections(owner, name, updated.sections)
+        if not embedding_skipped:
+            self._ensure_sidecar_from_sections(owner, name, updated.sections)
         tmp_path = index_path.with_name(f"{index_path.name}.{os.getpid()}.tmp")
         with open(tmp_path, "w", encoding="utf-8") as f:
             # jdoc#75: compact separators (see save_index).
@@ -2403,6 +2448,22 @@ class DocStore:
                 dead.unlink()
 
         self._write_content_mirror(content_dir, raw_files, resolved_root)
+
+        if compact_embeddings and deleted_files:
+            from ..embeddings import cache as _emb_cache
+            try:
+                _emb_cache.compact(
+                    str(self.base_path), owner, name,
+                    {s["content_hash"] for s in updated.sections if s.get("content_hash")},
+                )
+            except Exception as exc:
+                if sidecar_skips is not None:
+                    sidecar_skips["embedding_compaction"] = {
+                        "reason": "compaction_error", "detail": str(exc)[:200],
+                    }
+                logging.getLogger(__name__).warning(
+                    "Embedding compaction skipped for %s/%s: %s", owner, name, exc,
+                )
 
         return updated
 
