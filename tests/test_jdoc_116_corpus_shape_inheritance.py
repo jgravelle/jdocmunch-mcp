@@ -15,6 +15,7 @@ The load-bearing distinction is None vs []:
     None -> caller said nothing    -> inherit
     []   -> caller said "none"     -> widen, and disclose
 """
+import json
 from pathlib import Path
 
 import pytest
@@ -35,9 +36,9 @@ def _corpus(tmp_path):
     return root, store
 
 
-def _run(root, store, **kw):
+def _run(root, store, *, name="sel", **kw):
     from jdocmunch_mcp.tools.index_local import index_local
-    return index_local(path=str(root), name="sel", use_embeddings=False,
+    return index_local(path=str(root), name=name, use_embeddings=False,
                        use_ai_summaries=False, storage_path=str(store), **kw)
 
 
@@ -47,6 +48,11 @@ def _state(store):
     return (getattr(i, "corpus_selection", "") or "",
             list(getattr(i, "corpus_shape_patterns", None) or []),
             sorted(i.doc_paths))
+
+
+def _stored_files(store):
+    return {p.relative_to(store): p.read_bytes()
+            for p in store.rglob("*") if p.is_file()}
 
 
 class TestPatternsArePersisted:
@@ -84,6 +90,29 @@ class TestPatternsArePersisted:
 
 
 class TestInheritance:
+    @pytest.mark.parametrize("incremental", [True, False], ids=["refresh", "rebuild"])
+    def test_omitted_name_preserves_named_shape(self, tmp_path, incremental):
+        from jdocmunch_mcp.tools.list_docs import list_docs
+        from jdocmunch_mcp.tools.resolve_repo import doc_resolve_repo
+
+        root, store = _corpus(tmp_path)
+        first = _run(root, store, extra_ignore_patterns=["TEMPLATE.md"])
+        assert first["success"], first
+        selection_before = _state(store)[:2]
+        (root / "new.md").write_text("# New\nNew content.\n", encoding="utf-8")
+
+        refreshed = _run(root, store, name=None, incremental=incremental)
+
+        assert refreshed["success"], refreshed
+        assert refreshed["repo"] == first["repo"]
+        docs = list_docs(first["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in docs["docs"]} == {
+            "alpha.md", "beta.md", "new.md",
+        }
+        assert _state(store)[:2] == selection_before
+        resolved = doc_resolve_repo(str(root), storage_path=str(store))
+        assert resolved.get("repo") == first["repo"], resolved
+
     def test_silent_rerun_does_not_widen(self, tmp_path):
         """The defect. This is the CLI's exact shape: it says nothing."""
         root, store = _corpus(tmp_path)
@@ -129,6 +158,188 @@ class TestInheritance:
         sel, pats, docs = _state(store)
         assert pats == ["beta.md"]
         assert "TEMPLATE.md" in docs and "beta.md" not in docs
+
+
+class TestOmittedNameSelection:
+    def test_omitted_name_full_tree_does_not_adopt_or_block_on_subset(self, tmp_path):
+        from jdocmunch_mcp.tools.list_docs import list_docs
+
+        root, store = _corpus(tmp_path)
+        subset = _run(root, store, paths=["alpha.md"],
+                      extra_ignore_patterns=["TEMPLATE.md"])
+        assert subset["success"], subset
+
+        result = _run(root, store, name=None)
+
+        assert result["success"], result
+        assert result["repo"] != subset["repo"]
+        docs = list_docs(result["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in docs["docs"]} == {
+            "alpha.md", "beta.md", "TEMPLATE.md",
+        }
+        subset_docs = list_docs(subset["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in subset_docs["docs"]} == {"alpha.md"}
+
+    def test_omitted_name_prefers_unshaped_match_over_shaped_sibling(self, tmp_path):
+        from jdocmunch_mcp.tools.list_docs import list_docs
+
+        root, store = _corpus(tmp_path)
+        plain = _run(root, store, name="plain")
+        shaped = _run(root, store, extra_ignore_patterns=["TEMPLATE.md"])
+        assert plain["success"] and shaped["success"]
+
+        result = _run(root, store, name=None)
+
+        assert result["success"], result
+        assert result["repo"] == plain["repo"]
+        docs = list_docs(result["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in docs["docs"]} == {
+            "alpha.md", "beta.md", "TEMPLATE.md",
+        }
+        sibling_docs = list_docs(shaped["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in sibling_docs["docs"]} == {
+            "alpha.md", "beta.md",
+        }
+
+    def test_omitted_name_explicit_empty_patterns_preserves_named_shape(self, tmp_path):
+        from jdocmunch_mcp.tools.list_docs import list_docs
+
+        root, store = _corpus(tmp_path)
+        first = _run(root, store, extra_ignore_patterns=["TEMPLATE.md"])
+        assert first["success"], first
+
+        result = _run(root, store, name=None, extra_ignore_patterns=[])
+
+        assert result["success"], result
+        assert result["repo"] != first["repo"]
+        docs = list_docs(first["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in docs["docs"]} == {"alpha.md", "beta.md"}
+        selected_docs = list_docs(result["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in selected_docs["docs"]} == {
+            "alpha.md", "beta.md", "TEMPLATE.md",
+        }
+
+    def test_omitted_name_can_create_a_symlink_following_corpus(self, tmp_path):
+        from jdocmunch_mcp.tools.list_docs import list_docs
+
+        root, store = _corpus(tmp_path)
+        first = _run(root, store)
+        assert first["success"], first
+        before = _stored_files(store)
+
+        result = _run(root, store, name=None, follow_symlinks=True)
+
+        assert result["success"], result
+        assert result["repo"] != first["repo"]
+        docs = list_docs(first["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in docs["docs"]} == {
+            "alpha.md", "beta.md", "TEMPLATE.md",
+        }
+        after = _stored_files(store)
+        assert all(after.get(path) == content for path, content in before.items())
+
+    def test_omitted_name_does_not_block_on_follow_only_corpus(self, tmp_path):
+        from jdocmunch_mcp.tools.list_docs import list_docs
+
+        root, store = _corpus(tmp_path)
+        first = _run(root, store, follow_symlinks=True)
+        assert first["success"], first
+        original = _state(store)
+
+        result = _run(root, store, name=None)
+
+        assert result["success"], result
+        assert result["repo"] != first["repo"]
+        docs = list_docs(result["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in docs["docs"]} == {
+            "alpha.md", "beta.md", "TEMPLATE.md",
+        }
+        assert _state(store) == original
+
+    def test_omitted_name_does_not_block_on_legacy_shape_without_patterns(self, tmp_path):
+        from jdocmunch_mcp.storage.doc_store import DocStore
+        from jdocmunch_mcp.tools.list_docs import list_docs
+
+        root, store = _corpus(tmp_path)
+        first = _run(root, store, extra_ignore_patterns=["TEMPLATE.md"])
+        assert first["success"], first
+
+        # Older persisted indexes retained the descriptor, but not its patterns.
+        for filename in ("sel.json", "sel.summary.json"):
+            path = store / "local" / filename
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data.pop("corpus_shape_patterns")
+            path.write_text(json.dumps(data), encoding="utf-8")
+        loaded = DocStore(base_path=str(store)).load_index("local", "sel")
+        assert loaded is not None
+        assert loaded.corpus_shape_patterns == []
+        assert "+shape:" in loaded.corpus_selection
+        assert set(loaded.doc_paths) == {"alpha.md", "beta.md"}
+        original = _state(store)
+
+        result = _run(root, store, name=None)
+
+        assert result["success"], result
+        assert result["repo"] != first["repo"]
+        docs = list_docs(result["repo"], storage_path=str(store))
+        assert {doc["doc_path"] for doc in docs["docs"]} == {
+            "alpha.md", "beta.md", "TEMPLATE.md",
+        }
+        assert _state(store) == original
+
+    def test_omitted_name_uses_the_only_reproducible_shape(self, tmp_path):
+        root, store = _corpus(tmp_path)
+        first = _run(root, store, extra_ignore_patterns=["TEMPLATE.md"])
+        other = _run(root, store, name="linked", follow_symlinks=True,
+                     extra_ignore_patterns=["TEMPLATE.md"])
+        assert first["success"] and other["success"]
+
+        result = _run(root, store, name=None)
+
+        assert result["success"], result
+        assert result["repo"] == first["repo"]
+        assert "TEMPLATE.md" not in _state(store)[2]
+
+    def test_omitted_name_refuses_ambiguous_shapes_before_writing(self, tmp_path):
+        root, store = _corpus(tmp_path)
+        first = _run(root, store, extra_ignore_patterns=["TEMPLATE.md"])
+        other = _run(root, store, name="other", extra_ignore_patterns=["beta.md"])
+        assert first["success"] and other["success"]
+        before = _stored_files(store)
+
+        result = _run(root, store, name=None)
+
+        assert result.get("error") == "ambiguous_corpus_identity", result
+        assert {r["repo"] for r in result["candidates"]} == {
+            first["repo"], other["repo"],
+        }
+        assert _stored_files(store) == before
+
+    def test_omitted_name_refuses_unreproducible_shape_before_writing(self, tmp_path):
+        root, store = _corpus(tmp_path)
+        first = _run(root, store, follow_symlinks=True,
+                     extra_ignore_patterns=["TEMPLATE.md"])
+        assert first["success"]
+        before = _stored_files(store)
+
+        result = _run(root, store, name=None)
+
+        assert result.get("error") == "corpus_shape_unrecoverable", result
+        assert _stored_files(store) == before
+
+    def test_omitted_name_refuses_unreadable_candidate_before_writing(self, tmp_path):
+        root, store = _corpus(tmp_path)
+        assert _run(root, store, extra_ignore_patterns=["TEMPLATE.md"])["success"]
+        index_path = store / "local" / "sel.json"
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+        data["index_version"] += 1
+        index_path.write_text(json.dumps(data), encoding="utf-8")
+        before = _stored_files(store)
+
+        result = _run(root, store, name=None)
+
+        assert result.get("error") == "corpus_identity_unavailable", result
+        assert _stored_files(store) == before
 
 
 class TestLegacyIndexCannotSilentlyWiden:

@@ -124,6 +124,41 @@ def selection_covers(entry_selection: str, call_selection: str) -> bool:
     )
 
 
+def selection_is_full(selection: str) -> bool:
+    """Whether a descriptor represents a whole corpus, including legacy full."""
+    return _normalize_selection(selection).partition("+shape:")[0] == SELECTION_FULL
+
+
+def _local_indexes(store, root_norm: str, exclude_repo: str = "") -> list:
+    """Summary rows for local indexes at this exact normalized root."""
+    try:
+        repos = store.list_repos()
+    except Exception:
+        return []
+    matches = []
+    for entry in repos:
+        repo = entry.get("repo") or ""
+        if not repo.startswith("local/") or repo == exclude_repo:
+            continue
+        sr = entry.get("source_root") or ""
+        if not sr:
+            continue
+        try:
+            entry_root = os.path.normcase(str(Path(sr).resolve()))
+        except (OSError, ValueError):
+            continue
+        if entry_root == root_norm:
+            matches.append(entry)
+    return matches
+
+
+def find_shaped_full_corpus_indexes(store, root_norm: str) -> list:
+    """Potential shaped whole-corpus candidates; callers must load them."""
+    return [entry for entry in _local_indexes(store, root_norm)
+            if selection_is_full(entry.get("corpus_selection") or "")
+            and "+shape:" in (entry.get("corpus_selection") or "")]
+
+
 def find_equivalent_indexes(
     store,
     root_norm: str,
@@ -143,27 +178,8 @@ def find_equivalent_indexes(
     monolith parse). Returns compact entry dicts; never raises.
     """
     matcher = selection_covers if mode == "refresh" else selection_identical
-    try:
-        repos = store.list_repos()
-    except Exception:
-        return []
-    matches = []
-    for entry in repos:
-        repo = entry.get("repo") or ""
-        if not repo.startswith("local/") or repo == exclude_repo:
-            continue
-        sr = entry.get("source_root") or ""
-        if not sr:
-            continue
-        try:
-            entry_root = os.path.normcase(str(Path(sr).resolve()))
-        except (OSError, ValueError):
-            continue
-        if entry_root != root_norm:
-            continue
-        if matcher(entry.get("corpus_selection") or "", call_selection):
-            matches.append(entry)
-    return matches
+    return [entry for entry in _local_indexes(store, root_norm, exclude_repo)
+            if matcher(entry.get("corpus_selection") or "", call_selection)]
 
 
 def candidate_rows(entries: list) -> list:
