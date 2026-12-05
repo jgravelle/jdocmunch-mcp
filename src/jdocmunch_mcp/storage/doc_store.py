@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - non-Windows
 
 from ..embeddings import embed_query, cosine_similarity
 
-from ..parser.sections import SAFE_ANCHOR_ID_RE, names_with_more
+from ..parser.sections import SAFE_ANCHOR_ID_RE, names_with_more, normalize_anchor
 
 INDEX_VERSION = 3
 
@@ -703,15 +703,14 @@ class DocIndex:
         for sec in self.sections:
             for alias in sec.get("alias_ids") or ():
                 self._section_index.setdefault(alias, sec)
-        # (doc_path, anchor) -> [section, ...] in document order. A list, not a
-        # single section: the same id may be written twice in one document, and
-        # collapsing that here would discard the evidence a caller needs to be
-        # told about it.
+        # (doc_path, normalized anchor) -> original sections in document order.
+        # A list, not a single section: the same anchor may be written twice in
+        # one document. Keep every member so callers can see the ambiguity.
         self._anchor_index: dict = {}
         for sec in self.sections:
             anchor = sec.get("anchor")
             if anchor:
-                key = (sec.get("doc_path", ""), anchor)
+                key = (sec.get("doc_path", ""), normalize_anchor(anchor))
                 self._anchor_index.setdefault(key, []).append(sec)
         # Lazy content loader injected by DocStore.load_index. Signature:
         #   loader(doc_path: str, byte_start: int, byte_end: int) -> str
@@ -884,7 +883,7 @@ class DocIndex:
         if not ref or "#" not in ref:
             return None
         doc_part, _, anchor = ref.rpartition("#")
-        anchor = anchor.strip().lower()
+        anchor = normalize_anchor(anchor)
         if not anchor or not SAFE_ANCHOR_ID_RE.match(anchor):
             return None
         doc_part = doc_part.strip().replace("\\", "/").strip()

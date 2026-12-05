@@ -144,6 +144,11 @@ _SAFE_ANCHOR_ID_RE = re.compile(r"^[A-Za-z][\w-]*$")
 SAFE_ANCHOR_ID_RE = _SAFE_ANCHOR_ID_RE
 
 
+def normalize_anchor(anchor: str) -> str:
+    """Derive a lookup key without changing the stored authored anchor."""
+    return anchor.strip().lower()
+
+
 def split_explicit_id(title: str) -> tuple:
     """Split a heading title into (text_without_marker, explicit_id_or_None).
 
@@ -198,17 +203,18 @@ def duplicate_anchor_report(sections) -> list:
     for sec in sections or ():
         anchor = _get(sec, "anchor")
         if anchor:
-            grouped.setdefault((_get(sec, "doc_path"), anchor), []).append(sec)
+            key = (_get(sec, "doc_path"), normalize_anchor(anchor))
+            grouped.setdefault(key, []).append(sec)
 
     report = [
         {
             "doc_path": doc_path,
-            "anchor": anchor,
+            "anchor": _get(secs[0], "anchor"),
             "count": len(secs),
             "section_ids": [_get(x, "id") for x in secs],
             "titles": [_get(x, "title") for x in secs],
         }
-        for (doc_path, anchor), secs in grouped.items()
+        for (doc_path, _), secs in grouped.items()
         if len(secs) > 1
     ]
     report.sort(key=lambda r: (r["doc_path"], r["anchor"]))
@@ -248,7 +254,7 @@ def duplicate_anchor_warning(report: list) -> str:
     return (
         f"{len(report)} duplicate anchor id(s) written in the same document: "
         f"{shown}. A reference to one is ambiguous; give each "
-        f"heading a distinct {{#id}} to select one."
+        f"heading a distinct authored anchor to select one."
     )
 
 

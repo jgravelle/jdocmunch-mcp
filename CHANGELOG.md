@@ -24,6 +24,10 @@ A full-tree refresh that removed documents left their vectors in the embedding s
 
 The `section_ids` help for `get_sections`, `get_section_excerpts`, and `get_section_summaries` offered `doc.md#anchor` without identifying the required author-written explicit anchor. It now gives Markdown `{#id}` and Org `CUSTOM_ID` as examples and names `get_toc`, `search_sections`, and `get_document_outline` as sources of section IDs for ordinary headings. Existing ambiguity disclosures and per-entry correlation guidance are retained; retrieval behavior is unchanged. Fixes #230. Thanks to @mmashwani.
 
+### Fixed - authored anchor references use consistent case matching
+
+Authored anchors now use the same case-insensitive lookup and duplicate grouping across formats. An Org `CUSTOM_ID` such as `Install` resolves as `notes.org#INSTALL` while retaining its authored spelling and stored section ID. Case-equivalent anchors in one document are disclosed together, in document order, and index diagnostics show the first heading's authored spelling. Duplicate-anchor advice now applies to every supported format. Fixes #232. Reported by @mmashwani.
+
 ## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
 
 ### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)
