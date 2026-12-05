@@ -156,12 +156,17 @@ def load(
     model: str,
     dim: Optional[int],
     embed_chars: Optional[int] = None,
+    selected_keys: Optional[Iterable[str]] = None,
 ) -> dict[str, list]:
     """Return ``{content_hash: vector}`` for the matching identity.
 
     Identity mismatch (provider/model/dim/embed_chars) ⇒ empty dict (caller
     will re-embed and rewrite the cache). Missing file ⇒ empty dict.
     Corrupt lines are silently skipped.
+
+    ``selected_keys`` limits retained vectors, not the scan or the key memo.
+    None loads every vector; an empty iterable retains none. Later rows still
+    replace earlier values for the same exact key, including empty vectors.
 
     ⚠ ``embed_chars`` is checked here and not only at the key level (jdoc#111).
     Salting the per-section key alone leaves the header untouched, so the old
@@ -172,6 +177,8 @@ def load(
     if not path.exists():
         return {}
 
+    selected = set(selected_keys) if selected_keys is not None else None
+    all_keys = set() if selected is not None else None
     sig = _stat_sig(path)
     out: dict[str, list] = {}
     header_ok = False
@@ -204,12 +211,15 @@ def load(
                 h = entry.get("hash")
                 vec = entry.get("vector")
                 if isinstance(h, str) and isinstance(vec, list):
-                    out[h] = vec
+                    if all_keys is not None:
+                        all_keys.add(h)
+                    if selected is None or h in selected:
+                        out[h] = vec
     except OSError:
         return {}
     if header_ok:
         with _CACHE_LOCK:
-            _memo_put(path, sig, True, out.keys())
+            _memo_put(path, sig, True, out.keys() if all_keys is None else all_keys)
     return out
 
 

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed - retain requested embedding vectors during preparation
+
+Embedding preparation previously retained every cached vector in memory. It now
+keeps in memory only the vectors requested by the current sections while still
+scanning every row and recording all stored keys. This selection does not prune
+the stored sidecar. Later duplicate rows keep precedence, and legacy migration
+still loads the complete sidecar. The storage format and publication behavior are unchanged. Fixes #234. Reported by @mmashwani.
+
 ## [1.153.0] - 2026-12-05 - refreshes keep the corpus they were given
 
 All six changes in this release were reported and written by @mmashwani.
