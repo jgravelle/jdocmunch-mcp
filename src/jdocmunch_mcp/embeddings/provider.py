@@ -1001,6 +1001,7 @@ def prepare_embeddings(
     provider_name, model, dim = sidecar_identity(get_provider_name() or "")
     # jdoc#111: the char cap is part of the identity, not just the key salt.
     chars = _embed_chars()
+    keys = [_embed_cache_key(sec, embed_chars=chars) for sec in sections]
 
     cache_enabled = bool(owner and name)
     previous_identity = None
@@ -1010,13 +1011,13 @@ def prepare_embeddings(
         cached = _cache.load(
             storage_path, owner, name,
             provider=provider_name, model=model, dim=dim, embed_chars=chars,
+            selected_keys=keys if previous_identity is not None else None,
         )
     else:
         cached = {}
 
     # First pass: split sections into cache-hits and misses.
     misses: list = []
-    keys = [_embed_cache_key(sec, embed_chars=chars) for sec in sections]
     for sec, k in zip(sections, keys):
         vec = cached.get(k) if k else None
         if vec:
