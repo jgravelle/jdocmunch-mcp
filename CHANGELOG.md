@@ -2,39 +2,33 @@
 
 ## [Unreleased]
 
-### Automatic refresh honors ignored directory ancestors
+## [1.153.0] - 2026-12-05 - refreshes keep the corpus they were given
 
-The watcher and PostToolUse refresh checked only the changed file against `.gitignore` and stored ignore patterns. With a rule such as `/_generated/*`, `_generated/run/reference.md` could be indexed even though full discovery skips its parent directory. Automatic refresh now checks directory ancestors as well as the changed file, so it prunes the same ignored directories as full discovery. A re-included directory can admit its descendants, but an ignored ancestor above it remains a barrier. Explicit-path indexing is unchanged. Fixes #224. Thanks to @mmashwani.
+All six changes in this release were reported and written by @mmashwani.
+
+### Fixed - automatic refresh honors ignored directory ancestors (#224)
+
+The watcher and PostToolUse refresh checked only the changed file against `.gitignore` and stored ignore patterns. With a rule such as `/_generated/*`, `_generated/run/reference.md` could be indexed even though full discovery skips its parent directory. Automatic refresh now checks directory ancestors as well as the changed file, so it prunes the same ignored directories as full discovery. A re-included directory can admit its descendants, but an ignored ancestor above it remains a barrier. Explicit-path indexing is unchanged. Reported and fixed by @mmashwani.
 
 ### Fixed - omitted-name refreshes retain named corpus exclusions (#226)
 
-An omitted-name refresh of a tree indexed under a custom name with ignore patterns
-could create a second, wider index under the folder name. The refresh now recovers
-the stored patterns before discovery and reuses the established handle when its
-shape matches. Patternless shaped indexes, including follow-symlinks-only and older
-indexes, do not block a separate plain request; stored-pattern settings mismatches
-still refuse. Fix for [#226](https://github.com/jgravelle/jdocmunch-mcp/issues/226),
-contributed by [@mmashwani](https://github.com/mmashwani).
+An omitted-name refresh of a tree indexed under a custom name with ignore patterns could create a second, wider index under the folder name. The refresh now recovers the stored patterns before discovery and reuses the established handle when its shape matches. Patternless shaped indexes, including follow-symlinks-only and older indexes, do not block a separate plain request; stored-pattern settings mismatches still refuse. Reported and fixed by @mmashwani.
 
-### Full refreshes compact embedding vectors
+### Fixed - full refreshes compact embedding vectors (#225)
 
-A full-tree refresh that removed documents left their vectors in the embedding sidecar, so the sidecar did not shrink until a full rebuild. Eligible full-tree refreshes now compact the sidecar to live section keys; incomplete discovery or parsing does not authorize pruning. Local discovery now reports unreadable directories in `skip_counts.walk_error` and sets `coverage_complete: false`, instead of skipping them silently. `index_repo` and `index_file` responses can now carry `sidecars_skipped`. Fixes #225. Thanks to @mmashwani.
+A full-tree refresh that removed documents left their vectors in the embedding sidecar, so the sidecar did not shrink until a full rebuild. Eligible full-tree refreshes now compact the sidecar to live section keys; incomplete discovery or parsing does not authorize pruning. Local discovery now reports unreadable directories in `skip_counts.walk_error` and sets `coverage_complete: false`, instead of skipping them silently. `index_repo` and `index_file` responses can now carry `sidecars_skipped`. Reported and fixed by @mmashwani.
 
-### Changed - batch section help identifies authored anchors
+### Fixed - authored anchor references use consistent case matching (#232)
 
-The `section_ids` help for `get_sections`, `get_section_excerpts`, and `get_section_summaries` offered `doc.md#anchor` without identifying the required author-written explicit anchor. It now gives Markdown `{#id}` and Org `CUSTOM_ID` as examples and names `get_toc`, `search_sections`, and `get_document_outline` as sources of section IDs for ordinary headings. Existing ambiguity disclosures and per-entry correlation guidance are retained; retrieval behavior is unchanged. Fixes #230. Thanks to @mmashwani.
+An Org heading with `CUSTOM_ID: Install` was readable by its returned section ID but not as `notes.org#Install`, because the reference was case-folded and the stored Org anchor was not. Authored anchors now use the same case-insensitive lookup and duplicate grouping across formats, while keeping their authored spelling and stored section ID. Case-equivalent anchors in one document are disclosed together, in document order, and index diagnostics show the first heading's authored spelling. Duplicate-anchor advice now applies to every supported format. Reported and fixed by @mmashwani.
 
-### Fixed - authored anchor references use consistent case matching
+### Changed - batch section help identifies authored anchors (#230)
 
-Authored anchors now use the same case-insensitive lookup and duplicate grouping across formats. An Org `CUSTOM_ID` such as `Install` resolves as `notes.org#INSTALL` while retaining its authored spelling and stored section ID. Case-equivalent anchors in one document are disclosed together, in document order, and index diagnostics show the first heading's authored spelling. Duplicate-anchor advice now applies to every supported format. Fixes #232. Reported by @mmashwani.
+The `section_ids` help for `get_sections`, `get_section_excerpts`, and `get_section_summaries` offered `doc.md#anchor` without identifying the required author-written explicit anchor. It now gives Markdown `{#id}` and Org `CUSTOM_ID` as examples and names `get_toc`, `search_sections`, and `get_document_outline` as sources of section IDs for ordinary headings. Retrieval behavior is unchanged. Reported and fixed by @mmashwani.
 
-### Changed - concurrent reads share one cold document index load
+### Changed - concurrent reads share one cold document index load (#236)
 
-When a refresh and a document listing request the same cold index together,
-they now share one complete load instead of decoding it separately. Other
-index keys can load independently. Waiters retry after a rejected load and
-recheck the existing path/mtime cache key before reuse. Cache expiry settings,
-retention limits and response formats retain their existing behavior. Fixes #236. Reported by @mmashwani.
+When a refresh and a document listing requested the same cold index together, each decoded it separately. They now share one complete load. Other index keys load independently. Waiters retry after a rejected load and recheck the existing path/mtime cache key before reuse. Cache expiry settings, retention limits and response formats keep their existing behavior. Reported and fixed by @mmashwani.
 
 ## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
 
