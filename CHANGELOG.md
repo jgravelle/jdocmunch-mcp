@@ -20,6 +20,10 @@ contributed by [@mmashwani](https://github.com/mmashwani).
 
 A full-tree refresh that removed documents left their vectors in the embedding sidecar, so the sidecar did not shrink until a full rebuild. Eligible full-tree refreshes now compact the sidecar to live section keys; incomplete discovery or parsing does not authorize pruning. Local discovery now reports unreadable directories in `skip_counts.walk_error` and sets `coverage_complete: false`, instead of skipping them silently. `index_repo` and `index_file` responses can now carry `sidecars_skipped`. Fixes #225. Thanks to @mmashwani.
 
+### Changed - batch section help identifies authored anchors
+
+The `section_ids` help for `get_sections`, `get_section_excerpts`, and `get_section_summaries` offered `doc.md#anchor` without identifying the required author-written explicit anchor. It now gives Markdown `{#id}` and Org `CUSTOM_ID` as examples and names `get_toc`, `search_sections`, and `get_document_outline` as sources of section IDs for ordinary headings. Existing ambiguity disclosures and per-entry correlation guidance are retained; retrieval behavior is unchanged. Fixes #230. Thanks to @mmashwani.
+
 ## [1.152.0] - 2026-11-30 - an idle index can be released on a timer
 
 ### Added - `JDOCMUNCH_INDEX_CACHE_TTL` releases an idle index with no further call (#221)

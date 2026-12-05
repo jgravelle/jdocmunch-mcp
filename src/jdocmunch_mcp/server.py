@@ -899,7 +899,7 @@ def _all_tools() -> list[Tool]:
                     "section_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "List of section IDs to retrieve. v1.147+ — an entry may be a `doc.md#anchor` reference; an ambiguous one sets `anchor_ambiguous`, `anchor_scope`, `anchor_match_count`, `anchor_candidates` (at most 20), `anchor_candidates_truncated` and `warning` on its entry and at top level."
+                        "description": "List of section IDs to retrieve. v1.147+: an entry may be a `doc.md#anchor` reference to a heading with an author-written explicit anchor (for example, Markdown `{#id}` or Org `CUSTOM_ID`). For ordinary headings, use the section ID returned by `get_toc`, `search_sections`, or `get_document_outline`. An ambiguous one sets `anchor_ambiguous`, `anchor_scope`, `anchor_match_count`, `anchor_candidates` (at most 20), `anchor_candidates_truncated` and `warning` on its entry and at top level."
                     },
                     "verify": {
                         "type": "boolean",
@@ -1099,7 +1099,7 @@ def _all_tools() -> list[Tool]:
                     "section_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "List of section IDs. Order preserved; each entry carries `requested_id` for correlation. v1.147+ — an entry may be a `doc.md#anchor` reference; an ambiguous one sets `anchor_ambiguous`, `anchor_scope`, `anchor_match_count`, `anchor_candidates` (at most 20), `anchor_candidates_truncated` and `warning` on its entry and at top level."
+                        "description": "List of section IDs. Order preserved; each entry carries `requested_id` for correlation. v1.147+: an entry may be a `doc.md#anchor` reference to a heading with an author-written explicit anchor (for example, Markdown `{#id}` or Org `CUSTOM_ID`). For ordinary headings, use the section ID returned by `get_toc`, `search_sections`, or `get_document_outline`. An ambiguous one sets `anchor_ambiguous`, `anchor_scope`, `anchor_match_count`, `anchor_candidates` (at most 20), `anchor_candidates_truncated` and `warning` on its entry and at top level."
                     },
                     "max_bytes": {
                         "type": "integer",
@@ -1201,7 +1201,7 @@ def _all_tools() -> list[Tool]:
                     "section_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "List of section IDs to look up. Order preserved in response; each entry carries `requested_id` for correlation. v1.147+ — an entry may be a `doc.md#anchor` reference; an ambiguous one sets `anchor_ambiguous`, `anchor_scope`, `anchor_match_count`, `anchor_candidates` (at most 20), `anchor_candidates_truncated` and `warning` on its entry and at top level."
+                        "description": "List of section IDs to look up. Order preserved in response; each entry carries `requested_id` for correlation. v1.147+: an entry may be a `doc.md#anchor` reference to a heading with an author-written explicit anchor (for example, Markdown `{#id}` or Org `CUSTOM_ID`). For ordinary headings, use the section ID returned by `get_toc`, `search_sections`, or `get_document_outline`. An ambiguous one sets `anchor_ambiguous`, `anchor_scope`, `anchor_match_count`, `anchor_candidates` (at most 20), `anchor_candidates_truncated` and `warning` on its entry and at top level."
                     }
                 },
                 "required": ["repo", "section_ids"]
