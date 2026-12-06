@@ -63,6 +63,23 @@ def test_stored_hashes_reuses_keys_from_load(tmp_path, no_sidecar_reads):
     assert emb_cache.stored_hashes(str(tmp_path), OWNER, NAME) == {"a", "b"}
 
 
+def test_selected_load_retains_only_requested_vectors_and_all_keys(tmp_path, no_sidecar_reads):
+    """jdoc#234: retaining fewer vectors must not narrow the stored-key memo."""
+    vectors = {
+        "wanted#pv1": [0.25, -0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        "other#pv1": [-4.0, 3.0, 0.0, 1.0, 2.0, 5.0, 6.0, 7.0],
+        "later#pv1": [9.0, 2.0, -1.0, 0.0, 4.0, 3.0, 8.0, 5.0],
+    }
+    emb_cache.write(str(tmp_path), OWNER, NAME, provider="fake", model="m", dim=DIM,
+                    entries=vectors.items())
+    emb_cache._KEY_MEMO.clear()
+    loaded = emb_cache.load(str(tmp_path), OWNER, NAME, provider="fake", model="m", dim=DIM,
+                            selected_keys={"wanted#pv1"})
+    assert loaded == {"wanted#pv1": vectors["wanted#pv1"]}
+    no_sidecar_reads()
+    assert emb_cache.stored_hashes(str(tmp_path), OWNER, NAME) == {"wanted", "other", "later"}
+
+
 def test_append_entries_skips_its_rescan_and_stays_correct(tmp_path, no_sidecar_reads):
     _write(tmp_path, ["a#pv1"])
     no_sidecar_reads()

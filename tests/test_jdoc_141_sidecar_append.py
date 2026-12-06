@@ -83,6 +83,45 @@ def test_matching_identity_appends_and_keeps_existing_bytes(tmp_path, fake_provi
     assert after[len(before):].count(b'"hash"') == 2
 
 
+def test_preparation_retains_only_requested_vectors_with_existing_identity(
+    tmp_path, fake_provider, monkeypatch
+):
+    """jdoc#234: observe the actual loaded cohort during real preparation."""
+    sections = [_Section("wanted"), _Section("other"), _Section("later")]
+    chars = emb_provider._embed_chars()
+    keys = [emb_provider._embed_cache_key(section, embed_chars=chars) for section in sections]
+    assert len(set(keys)) == 3
+    vectors = [
+        [0.25, -0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        [-4.0, 3.0, 0.0, 1.0, 2.0, 5.0, 6.0, 7.0],
+        [9.0, 2.0, -1.0, 0.0, 4.0, 3.0, 8.0, 5.0],
+    ]
+    emb_cache.write(
+        str(tmp_path), "local", "corpus", provider="fake", model="fake-model", dim=DIM,
+        embed_chars=chars, entries=zip(keys, vectors),
+    )
+    previous_identity = emb_cache.identity(str(tmp_path), "local", "corpus")
+    assert previous_identity is not None
+    loaded_cohort = {}
+    real_load = emb_cache.load
+
+    def observe_loaded_data(*args, **kwargs):
+        loaded = real_load(*args, **kwargs)
+        loaded_cohort.update(loaded)
+        return loaded
+
+    monkeypatch.setattr(emb_cache, "load", observe_loaded_data)
+    batch = emb_provider.prepare_embeddings(
+        [sections[0]], owner="local", name="corpus", storage_path=str(tmp_path),
+    )
+    expected = {keys[0]: vectors[0]}
+    assert loaded_cohort == expected
+    assert sections[0].embedding == vectors[0]
+    assert batch is not None
+    assert batch.previous_identity == previous_identity
+    assert batch.rows == expected
+
+
 def test_matching_identity_does_not_call_write(tmp_path, fake_provider, monkeypatch):
     _embed([_Section(f"h{i:03d}") for i in range(10)], tmp_path)
     calls = []
