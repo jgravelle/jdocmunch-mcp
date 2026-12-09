@@ -556,6 +556,8 @@ All errors return:
 | `JDOCMUNCH_SUMMARIZER_MODEL`      | Model name served at `JDOCMUNCH_SUMMARIZER_URL`. Both must be set for auto-detect to select it | No |
 | `JDOCMUNCH_SUMMARIZER_API_KEY`    | Optional key for the `openai-compatible` summarizer; local runtimes usually ignore it | No |
 | `JDOCMUNCH_ALLOW_PAID_SUMMARIES`  | Allow auto-detect to select a paid cloud summarizer from an ambient API key (default: off) | No |
+| `JDOCMUNCH_SUMMARIZER_TEMPERATURE` | Temperature sent with each summarizer request (default: `0`). `null` never sends one. A model that refuses the parameter is retried once without it either way | No |
+| `JDOCMUNCH_SUMMARIZER_EXTRA_BODY` | JSON object merged into every Anthropic and OpenAI-compatible summarizer request, e.g. `{"thinking": {"type": "disabled"}}` or `{"max_completion_tokens": 800}` (naming the latter stops `max_tokens` being sent) | No |
 | `DOC_INDEX_PATH`                  | Custom storage path (default: `~/.doc-index/`)                       | No       |
 | `JDOCMUNCH_GIT_TIMEOUT`           | Per-call `git` subprocess ceiling in seconds for local repo@sha probing (default: `10`; `<= 0` disables) | No |
 | `JDOCMUNCH_SHARE_SAVINGS`         | Set to `0` to disable anonymous token savings reporting              | No       |
