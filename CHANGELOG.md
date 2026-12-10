@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed - a summarizer model that refuses `temperature` gets its summaries anyway (#240)
+
+Pointed at a model that refuses `temperature`, such as Claude Haiku 5.5, the summarizer produced no AI summaries. Both the Anthropic and the OpenAI-compatible paths sent `temperature=0.0`, the model refused it, and every batch fell back to the section title. Nothing reached the log, because the batch loop caught the error and recorded none.
+
+Now a request refused because of `temperature` (read from the server's error message, never from a body that may echo the documents) is retried once without it. Only when that retry succeeds is the model sent none for the rest of the process. Any other failure is not retried, and every failed batch is logged as a warning with its error. **The default temperature is unchanged**: 0 is still sent to every model that accepts it. `JDOCMUNCH_SUMMARIZER_TEMPERATURE` sets the value, and `null` never sends one. `JDOCMUNCH_SUMMARIZER_EXTRA_BODY` (a JSON object) adds request fields on both paths. The OpenAI-compatible token limit is chosen by endpoint: `max_completion_tokens` for OpenAI's API and Azure OpenAI, whose reasoning models reject `max_tokens`, and `max_tokens` everywhere else. Naming `max_completion_tokens` in the extra body stops `max_tokens` being sent. This mirrors jcodemunch-mcp 1.108.534.
+
+### Fixed - a summary cut off at the output limit is retried, never kept (#240)
+
+With a thinking model, the output budget could run out mid-answer. Nothing read why a response stopped, so the last line of a cut-off answer was kept as a summary, cut mid-sentence, and the sections after it fell back to the title with no warning. Now an answer cut at the output limit is retried once with room to finish: twice the budget, and thinking turned off where the endpoint is Anthropic's. A token limit or `thinking` setting in the extra body is the user's and is left alone. When the retry finishes, the model is sent that way for the rest of the process, so a thinking model costs two requests once, not on every batch. When the retry is refused or is cut off too, later batches for that model are not retried; a rate limit, a server error or a timeout does not count. A batch still cut off drops its partial last line, and the run ends with a warning that counts those batches. A model whose answers finish costs exactly the one request it did before. The native Anthropic path now reads text from the blocks whose type is `text`, so a leading thinking block is not taken as the answer. Gemini sends no output limit and is not retried, but an answer it reports as cut at `MAX_TOKENS` drops its partial line. Reported by @BaGRoS.
+
 ## [1.153.1] - 2026-12-06 - preparation keeps only the vectors it needs
 
 ### Changed - retain requested embedding vectors during preparation (#234)

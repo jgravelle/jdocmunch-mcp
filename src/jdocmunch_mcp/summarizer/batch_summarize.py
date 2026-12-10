@@ -1,9 +1,12 @@
 """Three-tier summarization for doc sections: heading > AI > title fallback."""
 
+import json
 import logging
 import os
 import re
+import threading
 from typing import Optional
+from urllib.parse import urlparse
 
 from ..parser.sections import Section
 
@@ -62,6 +65,245 @@ def title_fallback(section: Section) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Request settings: temperature, extra body, token-limit key (jdoc#240)
+# ---------------------------------------------------------------------------
+
+def _resolve_temperature() -> Optional[float]:
+    """The temperature to send, or None for "never send one" (jdoc#240).
+
+    Unset means 0.0, the value every request carried before. ``null`` (or
+    ``none``) sends none. Ported from jcodemunch-mcp #1722.
+    """
+    raw = os.environ.get("JDOCMUNCH_SUMMARIZER_TEMPERATURE", "").strip()
+    if not raw:
+        return 0.0
+    if raw.lower() in ("null", "none"):
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("JDOCMUNCH_SUMMARIZER_TEMPERATURE must be a number or null; sending 0")
+        return 0.0
+
+
+def _resolve_extra_body() -> dict:
+    """``JDOCMUNCH_SUMMARIZER_EXTRA_BODY``: a JSON object merged into every
+    summarizer request, e.g. ``{"thinking": {"type": "disabled"}}``. {} when
+    unset or not a JSON object."""
+    raw = os.environ.get("JDOCMUNCH_SUMMARIZER_EXTRA_BODY", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        logger.warning("JDOCMUNCH_SUMMARIZER_EXTRA_BODY is not valid JSON; ignoring: %s", exc)
+        return {}
+    if not isinstance(parsed, dict):
+        logger.warning("JDOCMUNCH_SUMMARIZER_EXTRA_BODY must be a JSON object; ignoring")
+        return {}
+    return parsed
+
+
+#: ``(provider, endpoint, model)`` that refused ``temperature`` in this
+#: process. The first refusal retries that batch once without it; the model is
+#: recorded only after that retry succeeds, so a misread error costs one
+#: request, never the setting for the rest of the process.
+_TEMPERATURE_REFUSED: set = set()
+_TEMPERATURE_REFUSED_LOCK = threading.Lock()
+
+
+def _temperature_refused(key: tuple) -> bool:
+    with _TEMPERATURE_REFUSED_LOCK:
+        return key in _TEMPERATURE_REFUSED
+
+
+def _remember_temperature_refused(key: tuple, reason: str) -> None:
+    with _TEMPERATURE_REFUSED_LOCK:
+        new = key not in _TEMPERATURE_REFUSED
+        _TEMPERATURE_REFUSED.add(key)
+    if new:
+        logger.warning(
+            "summarizer model %s refused a request carrying temperature (%s); the "
+            "retry without it succeeded, so none is sent to it for the rest of this "
+            "process (set JDOCMUNCH_SUMMARIZER_TEMPERATURE=null to never send one)",
+            key[2], reason[:200],
+        )
+
+
+#: How a server says it will not take the parameter. The word alone is not
+#: enough: an unrelated 400 can echo the request, and the request carries the
+#: user's documents, which may well say "temperature".
+_REFUSAL_RE = re.compile(
+    r"temperature[^.\n]{0,60}?(?:deprecated|not supported|unsupported|not allowed|"
+    r"does not support|is not available|cannot be (?:set|used))"
+    r"|(?:unsupported|unknown|unrecognized|unexpected|extra)[^.\n]{0,40}?"
+    r"(?:parameter|argument|field|keyword|inputs?)[^.\n]{0,20}?['\"`]?temperature\b",
+    re.IGNORECASE,
+)
+
+
+def _error_message(exc: BaseException) -> tuple:
+    """``(message, param)`` from an API error's structured body, else
+    ``(str(exc), "")``. Only the server's own message and ``param`` are read,
+    never the raw body, which may echo the prompt."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error", body)
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            param = err.get("param")
+            return err["message"], param if isinstance(param, str) else ""
+        if isinstance(err, str):
+            return err, ""
+    return str(exc), ""
+
+
+def _rejects_temperature(exc: BaseException) -> Optional[str]:
+    """The server's reason when *exc* refuses ``temperature``, else None.
+
+    The Anthropic SDK raises a client-side ``TypeError`` for the keyword on
+    newer models, and the APIs answer 400 naming the parameter. Any other
+    failure is not this, and retrying it without temperature would hide it.
+    """
+    if isinstance(exc, TypeError):
+        text = str(exc)
+        return text if "'temperature'" in text and "keyword argument" in text else None
+    response = getattr(exc, "response", None)
+    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
+    if status != 400:
+        return None
+    message, param = _error_message(exc)
+    if param == "temperature" or _REFUSAL_RE.search(message):
+        return message
+    return None
+
+
+def _host(base_url: Optional[str]) -> str:
+    try:
+        return (urlparse(base_url or "").hostname or "").lower()
+    except ValueError:
+        logger.debug("summarizer base URL %r does not parse", base_url, exc_info=True)
+        return ""
+
+
+def _chat_token_limit_key(base_url: Optional[str]) -> str:
+    """``max_completion_tokens`` for OpenAI and Azure OpenAI, whose reasoning
+    models reject ``max_tokens``; ``max_tokens`` for every other server."""
+    host = _host(base_url)
+    if host == "api.openai.com" or host.endswith(".openai.azure.com"):
+        return "max_completion_tokens"
+    return "max_tokens"
+
+
+# ---------------------------------------------------------------------------
+# Truncation (jdoc#240)
+# ---------------------------------------------------------------------------
+
+#: ``(provider, endpoint, model)`` whose answers ran out of output budget and
+#: then finished on the retry shape. Later batches for it start that way, so
+#: a thinking model is not charged two requests per batch. Recorded only after
+#: a retry FINISHED. Process memory only.
+_TRUNCATION_RETRY_FIRST: set = set()
+_TRUNCATION_RETRY_FIRST_LOCK = threading.Lock()
+
+#: The thinking setting a truncation retry sends to an Anthropic endpoint.
+_THINKING_OFF = {"type": "disabled"}
+
+
+def _retry_first(key: tuple) -> bool:
+    with _TRUNCATION_RETRY_FIRST_LOCK:
+        return key in _TRUNCATION_RETRY_FIRST
+
+
+def _remember_retry_first(key: tuple) -> None:
+    with _TRUNCATION_RETRY_FIRST_LOCK:
+        new = key not in _TRUNCATION_RETRY_FIRST
+        _TRUNCATION_RETRY_FIRST.add(key)
+    if new:
+        logger.warning(
+            "summarizer model %s ran out of output budget mid-answer; the retry with "
+            "more room finished, so later batches for it are sent that way for the "
+            "rest of this process",
+            key[2],
+        )
+
+
+#: ``(provider, endpoint, model)`` whose retry with more room failed or was
+#: cut off again. Later batches for it are not retried, so an endpoint that
+#: rejects the retry shape costs one extra request per process, never one per
+#: batch. Process memory only.
+_TRUNCATION_RETRY_FUTILE: set = set()
+
+
+def _retry_futile(key: tuple) -> bool:
+    with _TRUNCATION_RETRY_FIRST_LOCK:
+        return key in _TRUNCATION_RETRY_FUTILE
+
+
+def _remember_retry_futile(key: tuple, why: str) -> None:
+    with _TRUNCATION_RETRY_FIRST_LOCK:
+        new = key not in _TRUNCATION_RETRY_FUTILE
+        _TRUNCATION_RETRY_FUTILE.add(key)
+    if new:
+        logger.warning(
+            "summarizer model %s ran out of output budget mid-answer and the retry "
+            "with more room did not help (%s); later cut-off batches for it are not "
+            "retried for the rest of this process",
+            key[2], why[:200],
+        )
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """A failure that says nothing about the retry's shape: a rate limit, a
+    server error, a timeout or a dropped connection. Such a failed retry does
+    not mark the model as not helped by retrying."""
+    response = getattr(exc, "response", None)
+    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
+    if isinstance(status, int) and (status == 429 or status >= 500):
+        return True
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "connect" in name
+
+
+def _drop_partial_tail(text: str) -> str:
+    """*text* without its last line: an answer cut at the output limit ends
+    mid-sentence, and that line must not be kept as a summary."""
+    body = text.rstrip()
+    cut = body.rfind("\n")
+    return body[:cut] if cut >= 0 else ""
+
+
+def _anthropic_answer(response) -> tuple:
+    """``(text, truncated)`` from a Messages API response.
+
+    Text is read from blocks whose type is ``text``: with thinking on, the
+    first block is a thinking block with no text. An answer cut at the output
+    limit may carry no text at all; that is an empty truncated answer.
+    """
+    truncated = getattr(response, "stop_reason", None) == "max_tokens"
+    parts = []
+    for block in getattr(response, "content", None) or []:
+        kind = getattr(block, "type", None)
+        if isinstance(kind, str) and kind != "text":
+            continue
+        text = getattr(block, "text", None)
+        if isinstance(text, str):
+            parts.append(text)
+    if not parts and not truncated:
+        raise ValueError("Anthropic response carried no text block")
+    return "\n".join(parts), truncated
+
+
+def _gemini_truncated(response) -> bool:
+    """Whether a Gemini answer stopped at its output limit (``MAX_TOKENS``)."""
+    try:
+        reason = response.candidates[0].finish_reason
+    except (AttributeError, IndexError, TypeError):
+        logger.debug("Gemini response carried no finish_reason", exc_info=True)
+        return False
+    return getattr(reason, "name", reason) in ("MAX_TOKENS", 2)
+
+
+# ---------------------------------------------------------------------------
 # Base class + provider implementations
 # ---------------------------------------------------------------------------
 
@@ -69,36 +311,111 @@ class _BaseSummarizer:
     """Base for all AI summarizer providers."""
 
     max_tokens_per_batch: int = 600
+    #: Whether a cut-off answer is worth a second request with more room.
+    #: False where no output limit is sent, so the retry would repeat it.
+    _retries_with_room: bool = True
 
     def summarize_batch(self, sections: list, batch_size: int = 8) -> list:
         """Summarize sections that don't yet have summaries."""
+        self._graded_batches = 0
+        self._truncated_batches = 0
+        self._truncated_after_retry = 0
         to_summarize = [s for s in sections if not s.summary]
         for i in range(0, len(to_summarize), batch_size):
             batch = to_summarize[i:i + batch_size]
             self._summarize_one_batch(batch)
+        if self._truncated_batches:
+            logger.warning(
+                "AI summarizer answers were cut off at the output limit in %d of %d "
+                "batches (%d of them after a retry with more room); their unfinished "
+                "sections fell back to the title. Disable thinking "
+                "(JDOCMUNCH_SUMMARIZER_EXTRA_BODY) or use a model that does not "
+                "reason by default.",
+                self._truncated_batches, self._graded_batches, self._truncated_after_retry,
+            )
         return sections
 
     def _summarize_one_batch(self, batch: list):
         prompt = _build_prompt(batch)
         try:
-            text = self._call_api(prompt)
+            text, truncated, retried = self._answer(prompt)
+            if truncated:
+                text = _drop_partial_tail(text)
             summaries = _parse_response(text, len(batch))
-            for sec, summary in zip(batch, summaries):
-                sec.summary = summary if summary else title_fallback(sec)
-        except Exception:
+        except Exception as exc:
+            # The type and the head of the message only: an API error's text
+            # can carry the response body, which may echo the documents.
+            logger.warning(
+                "AI summarization failed, falling back to section titles: %s: %s",
+                type(exc).__name__, str(exc)[:200],
+            )
             for sec in batch:
                 if not sec.summary:
                     sec.summary = title_fallback(sec)
+            return
+        self._graded_batches = getattr(self, "_graded_batches", 0) + 1
+        if truncated:
+            self._truncated_batches = getattr(self, "_truncated_batches", 0) + 1
+            if retried:
+                self._truncated_after_retry = getattr(self, "_truncated_after_retry", 0) + 1
+        for sec, summary in zip(batch, summaries):
+            sec.summary = summary if summary else title_fallback(sec)
+
+    def _refusal_key(self) -> tuple:
+        return (type(self).__name__, getattr(self, "base_url", None) or "", getattr(self, "model", ""))
+
+    def _answer(self, prompt: str) -> tuple:
+        """``(text, truncated, retried)``. A cut-off answer is retried once
+        with room to finish; a failed retry keeps the first answer."""
+        key = self._refusal_key()
+        roomy = self._retries_with_room and _retry_first(key)
+        text, truncated = self._ask(prompt, roomy)
+        retried = roomy
+        if truncated and not roomy and self._retries_with_room and not _retry_futile(key):
+            try:
+                retry_text, retry_truncated = self._ask(prompt, True)
+            except Exception as exc:
+                logger.debug("retry of a cut-off summarizer batch failed", exc_info=True)
+                if not _is_transient(exc):
+                    _remember_retry_futile(key, f"the retry failed: {exc}")
+            else:
+                retried = True
+                text, truncated = retry_text, retry_truncated
+                if truncated:
+                    _remember_retry_futile(key, "the retry was cut off too")
+                else:
+                    _remember_retry_first(key)
+        return text, truncated, retried
+
+    def _ask(self, prompt: str, roomy: bool) -> tuple:
+        """One request, retried once without temperature if it was refused."""
+        key = self._refusal_key()
+        temperature = _resolve_temperature()
+        send = temperature is not None and not _temperature_refused(key)
+        try:
+            return self._request(prompt, temperature if send else None, roomy)
+        except Exception as exc:
+            reason = _rejects_temperature(exc) if send else None
+            if not reason:
+                raise
+            result = self._request(prompt, None, roomy)
+            _remember_temperature_refused(key, reason)
+            return result
+
+    def _request(self, prompt: str, temperature: Optional[float], roomy: bool) -> tuple:
+        """Send *prompt*; return ``(text, truncated)``. Subclasses override."""
+        raise NotImplementedError
 
     def _call_api(self, prompt: str) -> str:
-        """Send prompt to AI and return raw text. Subclasses must override."""
-        raise NotImplementedError
+        """Send prompt to AI and return raw text (the default request)."""
+        return self._request(prompt, _resolve_temperature(), False)[0]
 
 
 class _AnthropicSummarizer(_BaseSummarizer):
     """AI summarization via Anthropic Claude Haiku."""
 
     model = "claude-haiku-4-5-20251001"
+    base_url = ""
 
     def __init__(self):
         from anthropic import Anthropic
@@ -107,20 +424,30 @@ class _AnthropicSummarizer(_BaseSummarizer):
             raise ValueError("No ANTHROPIC_API_KEY")
         self._client = Anthropic(api_key=api_key)
 
-    def _call_api(self, prompt: str) -> str:
-        response = self._client.messages.create(
-            model=self.model,
-            max_tokens=self.max_tokens_per_batch,
-            temperature=0.0,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return response.content[0].text
+    def _request(self, prompt: str, temperature: Optional[float], roomy: bool) -> tuple:
+        extra = _resolve_extra_body()
+        kwargs = {
+            "model": self.model,
+            "max_tokens": self.max_tokens_per_batch * (2 if roomy else 1),
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if roomy and "thinking" not in extra:
+            # Through extra_body, not the SDK's ``thinking`` keyword: the
+            # floor (anthropic>=0.40) predates that keyword, and an SDK
+            # without it raises TypeError before sending anything.
+            extra = {**extra, "thinking": dict(_THINKING_OFF)}
+        if extra:
+            kwargs["extra_body"] = extra
+        return _anthropic_answer(self._client.messages.create(**kwargs))
 
 
 class _GeminiSummarizer(_BaseSummarizer):
     """AI summarization via Google Gemini Flash."""
 
     model = "gemini-2.0-flash"
+    _retries_with_room = False  # no output limit is sent
 
     def __init__(self):
         import google.generativeai as genai
@@ -130,9 +457,10 @@ class _GeminiSummarizer(_BaseSummarizer):
         genai.configure(api_key=api_key)
         self._client = genai.GenerativeModel(self.model)
 
-    def _call_api(self, prompt: str) -> str:
+    def _request(self, prompt: str, temperature: Optional[float], roomy: bool) -> tuple:
+        # This path has never sent a temperature or an output limit.
         response = self._client.generate_content(prompt)
-        return response.text
+        return response.text, _gemini_truncated(response)
 
 
 class _OpenAICompatSummarizer(_BaseSummarizer):
@@ -142,28 +470,44 @@ class _OpenAICompatSummarizer(_BaseSummarizer):
         from openai import OpenAI
         self._client = OpenAI(api_key=api_key, base_url=base_url)
         self.model = model
+        self.base_url = base_url
 
-    def _call_api(self, prompt: str) -> str:
-        response = self._client.chat.completions.create(
-            model=self.model,
-            max_tokens=self.max_tokens_per_batch,
-            temperature=0.0,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        content = response.choices[0].message.content
+    def _request(self, prompt: str, temperature: Optional[float], roomy: bool) -> tuple:
+        base_url = getattr(self, "base_url", None)
+        extra = dict(_resolve_extra_body())
+        key = _chat_token_limit_key(base_url)
+        kwargs = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        # Naming the newer limit in the extra body is how a user behind a
+        # gateway stops the older one a reasoning model rejects.
+        if not (key == "max_tokens" and "max_completion_tokens" in extra):
+            kwargs[key] = self.max_tokens_per_batch * (2 if roomy else 1)
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if roomy and _host(base_url) == "api.anthropic.com" and "thinking" not in extra:
+            extra["thinking"] = dict(_THINKING_OFF)
+        if extra:
+            kwargs["extra_body"] = extra
+        response = self._client.chat.completions.create(**kwargs)
+        choice = response.choices[0]
+        truncated = getattr(choice, "finish_reason", None) == "length"
+        content = choice.message.content
         if isinstance(content, str):
-            return content
+            return content, truncated
         if content:
             logger.warning(
                 "OpenAI-compatible summarizer returned non-string content; coercing to string",
                 extra={"model": self.model, "content_type": type(content).__name__},
             )
-            return str(content)
-        logger.warning(
-            "OpenAI-compatible summarizer returned empty content; falling back to empty response",
-            extra={"model": self.model},
-        )
-        return ""
+            return str(content), truncated
+        if not truncated:
+            logger.warning(
+                "OpenAI-compatible summarizer returned empty content; falling back to empty response",
+                extra={"model": self.model},
+            )
+        return "", truncated
 
 
 # ---------------------------------------------------------------------------
