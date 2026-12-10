@@ -1,6 +1,6 @@
 # jdocmunch-mcp
 
-**Version:** 1.153.1 |
+**Version:** 1.153.2 |
 **Tests:** `PYTHONPATH=src python -m pytest tests/ -q`
 
 ⚠ **`python -m pytest`, not bare `pytest`**, matching the rest of

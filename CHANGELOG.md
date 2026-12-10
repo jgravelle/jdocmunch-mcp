@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.153.2] - 2026-12-10 - a model that refuses temperature or runs out of room still gets summaries
+
 ### Fixed - a summarizer model that refuses `temperature` gets its summaries anyway (#240)
 
 Pointed at a model that refuses `temperature`, such as Claude Haiku 5.5, the summarizer produced no AI summaries. Both the Anthropic and the OpenAI-compatible paths sent `temperature=0.0`, the model refused it, and every batch fell back to the section title. Nothing reached the log, because the batch loop caught the error and recorded none.
